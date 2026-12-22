@@ -23,6 +23,9 @@ public final class EngineTest {
         compactionShrinksTablesAndKeepsData();
         scanMergesAllLayers();
         directoryLockRejectsSecondEngine();
+        getRejectsNullKey();
+        deleteRejectsNullKey();
+        scanRejectsNullBounds();
     }
 
     private static void directoryLockRejectsSecondEngine() throws IOException {
@@ -184,6 +187,57 @@ public final class EngineTest {
         }
     }
 
+    private static void getRejectsNullKey() throws IOException {
+        Path dir = tempDir();
+        try (LSMEngine engine = LSMEngine.open(dir)) {
+            assertRejectsNullArg(() -> engine.get(null), "key", "get(null) on empty store");
+            engine.put("k", "v".getBytes(StandardCharsets.UTF_8));
+            assertRejectsNullArg(() -> engine.get(null), "key", "get(null) on non-empty store");
+        } finally {
+            deleteRecursively(dir);
+        }
+    }
+
+    private static void deleteRejectsNullKey() throws IOException {
+        Path dir = tempDir();
+        try (LSMEngine engine = LSMEngine.open(dir)) {
+            assertRejectsNullArg(() -> engine.delete(null), "key", "delete(null) on empty store");
+            engine.put("k", "v".getBytes(StandardCharsets.UTF_8));
+            assertRejectsNullArg(() -> engine.delete(null), "key", "delete(null) on non-empty store");
+        } finally {
+            deleteRecursively(dir);
+        }
+    }
+
+    private static void scanRejectsNullBounds() throws IOException {
+        Path dir = tempDir();
+        try (LSMEngine engine = LSMEngine.open(dir)) {
+            assertRejectsNullArg(() -> engine.scan(null, "z"), "from", "scan(null, z) on empty store");
+            assertRejectsNullArg(() -> engine.scan("a", null), "to", "scan(a, null) on empty store");
+            engine.put("k", "v".getBytes(StandardCharsets.UTF_8));
+            assertRejectsNullArg(() -> engine.scan(null, "z"), "from", "scan(null, z) on non-empty store");
+            assertRejectsNullArg(() -> engine.scan("a", null), "to", "scan(a, null) on non-empty store");
+        } finally {
+            deleteRecursively(dir);
+        }
+    }
+
+    @FunctionalInterface
+    private interface IOAction {
+        void run() throws IOException;
+    }
+
+    private static void assertRejectsNullArg(IOAction action, String argName, String context) throws IOException {
+        try {
+            action.run();
+        } catch (IllegalArgumentException e) {
+            assertNotNull(e.getMessage(), context + " exception message");
+            assertTrue(e.getMessage().contains(argName),
+                    context + " message must name '" + argName + "', got: " + e.getMessage());
+            return;
+        }
+        throw new AssertionError(context + " must throw IllegalArgumentException");
+    }
     private static Path tempDir() throws IOException {
         return Files.createTempDirectory("flashkv-engine-test");
     }

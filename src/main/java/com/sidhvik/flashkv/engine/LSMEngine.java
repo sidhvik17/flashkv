@@ -105,6 +105,9 @@ public final class LSMEngine implements KVStore {
     @Override
     public synchronized void delete(String key) throws IOException {
         requireOpen();
+        if (key == null) {
+            throw new IllegalArgumentException("key must be non-null");
+        }
         wal.append(key, null);
         memtable.put(key, null);
         cache.remove(key);
@@ -114,6 +117,9 @@ public final class LSMEngine implements KVStore {
     @Override
     public synchronized byte[] get(String key) throws IOException {
         requireOpen();
+        if (key == null) {
+            throw new IllegalArgumentException("key must be non-null");
+        }
         byte[] cached = cache.get(key);
         if (cached != null) {
             return cached;
@@ -145,6 +151,12 @@ public final class LSMEngine implements KVStore {
     @Override
     public synchronized List<Entry> scan(String from, String to) throws IOException {
         requireOpen();
+        if (from == null) {
+            throw new IllegalArgumentException("from must be non-null");
+        }
+        if (to == null) {
+            throw new IllegalArgumentException("to must be non-null");
+        }
         List<MergedIterator.Source> sources = new ArrayList<>();
         sources.add(new MergedIterator.Source(
                 memtable.rangeIterator(from, to), Long.MAX_VALUE));
