@@ -20,7 +20,7 @@ javac -d out (Get-ChildItem src -Recurse -Filter *.java).FullName
 java -cp out com.sidhvik.flashkv.test.TestRunner
 ```
 
-The tests take a few seconds and end with `All 6 test suites passed.`
+The tests take a few seconds. When everything is fine, the last line says that all test suites passed.
 
 ## Pick an issue
 

@@ -99,7 +99,7 @@ javac -d out $(find src -name '*.java')
 # compile in Windows PowerShell
 javac -d out (Get-ChildItem src -Recurse -Filter *.java).FullName
 
-# run the test suite (skip list, bloom filter, LRU, WAL, SSTable, engine + crash recovery + locking)
+# run the test suite (skip list, bloom filter, LRU, WAL, SSTable, engine + crash recovery + locking, REPL)
 java -cp out com.sidhvik.flashkv.test.TestRunner
 
 # run the benchmark
