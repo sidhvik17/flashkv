@@ -1,5 +1,7 @@
 # FlashKV
 
+[![CI](https://github.com/sidhvik17/flashkv/actions/workflows/ci.yml/badge.svg)](https://github.com/sidhvik17/flashkv/actions/workflows/ci.yml)
+
 **An embedded, persistent key-value storage engine built from first principles in pure Java — zero dependencies.**
 
 FlashKV is a from-scratch implementation of the **Log-Structured Merge-tree (LSM-tree)** — the storage architecture that powers RocksDB, LevelDB, Apache Cassandra, ScyllaDB, HBase, and InfluxDB. Every data structure inside is hand-rolled: no `TreeMap`, no `LinkedHashMap`, no libraries. Just the algorithms, implemented carefully, tested, and benchmarked.
@@ -9,7 +11,7 @@ writes       :  ~40,000 ops/s   p50 9.1 µs    p99 56.8 µs
 random reads :  ~44,000 ops/s   p50 18.4 µs   p99 75.4 µs
 read misses  : ~200,000 ops/s   (bloom filters reject absent keys without touching disk)
 ```
-*(100,000 ops, 100-byte values, durable WAL flush on every write, single thread, consumer laptop)*
+*(100,000 ops, 100-byte values, WAL flushed to the OS on every write, single thread, consumer laptop)*
 
 ---
 
@@ -30,7 +32,7 @@ Every write the engine ever performs is sequential. That is why Cassandra can in
 ```
                      WRITE PATH                                READ PATH
                      ──────────                                ─────────
- put(k,v) ──► ① Write-Ahead Log (fsync'd, CRC32)      get(k) ──► ① LRU cache ── hit? return
+ put(k,v) ──► ① Write-Ahead Log (CRC32 records)       get(k) ──► ① LRU cache ── hit? return
                      │  (crash recovery)                            │ miss
                      ▼                                              ▼
               ② Skip-list memtable  ◄───────────────────── ② memtable lookup
@@ -57,7 +59,7 @@ Every write the engine ever performs is sequential. That is why Cassandra can in
 | SSTable lookup | **Sparse index + binary search** | O(log n/16) + ≤16-entry scan | Index one key per block: tiny memory footprint, near-direct disk access |
 | Compaction & scans | **K-way merge with min-heap** | O(N log k) | Merges k sorted runs; recency ordering makes newest version win and lets tombstones shadow older data |
 | Read cache | **Hand-rolled LRU** (HashMap + intrusive doubly linked list, sentinels) | O(1) get/put/evict | Hot keys never touch the memtable or disk |
-| Durability | **Write-ahead log** with CRC32-framed records | O(1) append | Crash mid-write? Replay stops cleanly at the torn record — acknowledged writes are never lost |
+| Durability | **Write-ahead log** with CRC32-framed records | O(1) append | Crash mid-write? Replay restores every record before the torn one and stops there |
 | Range scans | **Merge iterators** across all layers | O(result · log k) | One sorted, deduplicated view over memtable + every SSTable |
 
 ## Crash safety (tested, not claimed)
@@ -66,6 +68,11 @@ Every write the engine ever performs is sequential. That is why Cassandra can in
 - WAL records are CRC32-framed; a torn write at the tail is detected and skipped — verified by a test that appends a garbage half-record.
 - SSTables are fsync'd before the WAL covering them is discarded; the ordering is what makes the handoff safe.
 - A LevelDB-style `LOCK` file (OS-level exclusive lock) prevents two engine instances from corrupting one directory.
+
+Known limits:
+
+- The WAL is handed to the operating system on every write but not fsync'd. A killed process keeps its writes; a power cut can lose the latest ones.
+- Open crash-recovery bugs are listed under the [bug label](https://github.com/sidhvik17/flashkv/issues?q=is%3Aissue+is%3Aopen+label%3Abug). Do not store data here that you cannot lose.
 
 ## SSTable file format
 
@@ -79,7 +86,7 @@ Every write the engine ever performs is sequential. That is why Cassandra can in
 └────────────────────────────────────────────┘
 ```
 
-A reader memory-maps only the sparse index and bloom filter (~1/16th of keys); data stays on disk until a lookup proves it is needed.
+A reader loads only the sparse index (every 16th key) and the bloom filter into memory; data stays on disk until a lookup proves it is needed.
 
 ## Build & run
 
@@ -88,6 +95,9 @@ Requires JDK 21+. No dependencies, no build tool needed:
 ```bash
 # compile
 javac -d out $(find src -name '*.java')
+
+# compile in Windows PowerShell
+javac -d out (Get-ChildItem src -Recurse -Filter *.java).FullName
 
 # run the test suite (skip list, bloom filter, LRU, WAL, SSTable, engine + crash recovery + locking)
 java -cp out com.sidhvik.flashkv.test.TestRunner
@@ -104,11 +114,11 @@ Sidhvik
 > stats
 ```
 
-Maven users: `mvn package` produces a runnable jar.
+Maven users: `mvn package` produces a runnable jar. It does not run the tests; use the command above.
 
 ## Design decisions & trade-offs
 
-- **Durability vs. throughput** — the WAL flushes on every write (no batching). Group commit would multiply write throughput; chose simplicity + strict durability first.
+- **Durability vs. throughput** — the WAL is flushed to the OS on every write, without fsync or batching. Surviving a power cut needs an fsync per write, and group commit to pay for it.
 - **Size-tiered, full compaction** — merging *all* tables at once is when dropping tombstones is provably safe (no older layer can resurrect a deleted key). Leveled compaction (RocksDB-style) trades this simplicity for lower space amplification.
 - **Coarse-grained locking** — one lock on the engine. Correct and simple; the production path is sharded memtables + immutable-memtable handoff + background compaction threads.
 - **Sparse index granularity (16)** — classic space/time knob: 16× less index memory for ≤16 extra entry reads per lookup.
@@ -138,3 +148,11 @@ src/main/java/com/sidhvik/flashkv/
   bench/       throughput/latency benchmark
 src/test/java/ zero-dependency test suite
 ```
+
+## Contributing
+
+New contributors are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) has the setup and the rules, and the [open issues](https://github.com/sidhvik17/flashkv/issues) are marked by level.
+
+## License
+
+[MIT](LICENSE)
