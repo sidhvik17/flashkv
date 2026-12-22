@@ -31,6 +31,7 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
+          cache: maven
 
       - name: Compile
         run: javac -d out $(find src -name '*.java')
