@@ -42,11 +42,14 @@ import java.util.List;
  */
 public final class LSMEngine implements KVStore {
 
-    /** Tuning knobs, chosen so defaults behave well for ~100-byte values. */
+    /** Engine settings for {@link LSMEngine#open(Path, Config)}. Each setting must be at least 1. */
     public static final class Config {
+        /** Memtable size in bytes that triggers a flush (minimum 1). */
         public long memtableFlushBytes = 1L << 20; // 1 MiB
-        public int compactionThreshold = 4;        // tables before full merge
-        public int cacheCapacity = 10_000;         // entries in the read cache
+        /** Number of SSTables that triggers a full merge (minimum 1, which compacts on every flush). */
+        public int compactionThreshold = 4;
+        /** Maximum number of entries in the read cache (minimum 1). */
+        public int cacheCapacity = 10_000;
     }
 
     private static final String SSTABLE_PREFIX = "sstable-";
@@ -76,7 +79,19 @@ public final class LSMEngine implements KVStore {
         return open(dir, new Config());
     }
 
+    /**
+     * Opens the store, checking the configuration before creating the directory.
+     *
+     * @throws IllegalArgumentException if config is null or any setting is less than 1
+     */
     public static LSMEngine open(Path dir, Config config) throws IOException {
+        if (config == null) {
+            throw new IllegalArgumentException("config is null");
+        }
+        requirePositive("memtableFlushBytes", config.memtableFlushBytes);
+        requirePositive("compactionThreshold", config.compactionThreshold);
+        requirePositive("cacheCapacity", config.cacheCapacity);
+
         Files.createDirectories(dir);
         LSMEngine engine = new LSMEngine(dir, config);
         engine.acquireDirectoryLock();
@@ -88,6 +103,12 @@ public final class LSMEngine implements KVStore {
             throw e;
         }
         return engine;
+    }
+
+    private static void requirePositive(String setting, long value) {
+        if (value < 1) {
+            throw new IllegalArgumentException(setting + " must be at least 1: " + value);
+        }
     }
 
     @Override

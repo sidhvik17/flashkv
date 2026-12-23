@@ -32,6 +32,8 @@ public final class EngineTest {
         compactingCleanSingleTableLeavesItAlone();
         scanMergesAllLayers();
         directoryLockRejectsSecondEngine();
+        openRejectsInvalidConfigBeforeCreatingDirectory();
+        openAcceptsMinimumConfig();
         getRejectsNullKey();
         deleteRejectsNullKey();
         scanRejectsNullBounds();
@@ -564,6 +566,53 @@ public final class EngineTest {
                 }
                 previous = entry.key();
             }
+        } finally {
+            deleteRecursively(dir);
+        }
+    }
+
+    private static void openRejectsInvalidConfigBeforeCreatingDirectory() throws IOException {
+        for (int value : new int[]{0, -1}) {
+            LSMEngine.Config config = new LSMEngine.Config();
+            config.memtableFlushBytes = value;
+            assertInvalidConfig(config, "memtableFlushBytes must be at least 1: " + value);
+
+            config = new LSMEngine.Config();
+            config.compactionThreshold = value;
+            assertInvalidConfig(config, "compactionThreshold must be at least 1: " + value);
+
+            config = new LSMEngine.Config();
+            config.cacheCapacity = value;
+            assertInvalidConfig(config, "cacheCapacity must be at least 1: " + value);
+        }
+        assertInvalidConfig(null, "config is null");
+    }
+
+    private static void assertInvalidConfig(LSMEngine.Config config, String expectedMessage) throws IOException {
+        Path parent = tempDir();
+        Path dir = parent.resolve("store");
+        try {
+            LSMEngine.open(dir, config).close();
+            throw new AssertionError("open should have rejected the config: " + expectedMessage);
+        } catch (IllegalArgumentException e) {
+            assertEquals(expectedMessage, e.getMessage(), "invalid config message");
+            assertTrue(Files.notExists(dir), "invalid config must not create the store directory");
+        } finally {
+            deleteRecursively(parent);
+        }
+    }
+
+    private static void openAcceptsMinimumConfig() throws IOException {
+        LSMEngine.Config config = new LSMEngine.Config();
+        config.memtableFlushBytes = 1;
+        config.compactionThreshold = 1;
+        config.cacheCapacity = 1;
+        Path dir = tempDir();
+        try (LSMEngine engine = LSMEngine.open(dir, config)) {
+            engine.put("a", value(1));
+            engine.put("b", value(2));
+            assertEquals(1L, tableCount(dir), "threshold 1 keeps a single table");
+            assertArrayEquals(value(1), engine.get("a"), "first value survives eviction and compaction");
         } finally {
             deleteRecursively(dir);
         }
