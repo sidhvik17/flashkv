@@ -33,6 +33,8 @@ public final class FlashKVTest {
         testUnknownCommandSuggestsHelp();
         testExitAndQuit();
         testValidFlow();
+        testQuotedKeys();
+        testPutPreservesValue();
     }
 
     private static void testHelpOptions() throws Exception {
@@ -197,7 +199,16 @@ public final class FlashKVTest {
                     {"del   ", "Usage: del <key>"},
                     {"scan", "Usage: scan <from> <to>"},
                     {"scan apple", "Usage: scan <from> <to>"},
-                    {"scan   ", "Usage: scan <from> <to>"}
+                    {"scan   ", "Usage: scan <from> <to>"},
+                    {"get a b", "Usage: get <key>"},
+                    {"del a b", "Usage: del <key>"},
+                    {"scan a b c", "Usage: scan <from> <to>"},
+                    {"get \"a b", "Usage: get <key>"},
+                    {"del \"a b", "Usage: del <key>"},
+                    {"scan \"a b", "Usage: scan <from> <to>"},
+                    {"scan a \"b", "Usage: scan <from> <to>"},
+                    {"put \"a b", "Usage: put <key> <value>"},
+                    {"put \"a b\"c 1", "Usage: put <key> <value>"}
             };
 
             for (String[] c : cases) {
@@ -225,6 +236,15 @@ public final class FlashKVTest {
             byte[] actual = engine.get("k1");
             Asserts.assertNotNull(actual, "expected k1 to still exist");
             Asserts.assertArrayEquals(expectedValue, actual, "invalid del should not remove k1");
+            engine.put("a b", expectedValue);
+
+            FlashKV.execute(engine, "del a b", out);
+
+            Asserts.assertArrayEquals(
+                    expectedValue,
+                    engine.get("a b"),
+                    "invalid del must not delete a key containing spaces"
+            );
         });
     }
 
@@ -239,6 +259,10 @@ public final class FlashKVTest {
             Asserts.assertTrue(output.contains("scan <from> <to>"), "missing scan usage");
             Asserts.assertTrue(output.contains("help"), "missing help command");
             Asserts.assertTrue(output.contains("exit / quit"), "missing exit/quit command");
+            Asserts.assertTrue(
+                    output.contains("double quotes"),
+                    "missing quoted-key instructions"
+            );
         });
     }
 
@@ -259,6 +283,94 @@ public final class FlashKVTest {
             buffer.reset();
             Asserts.assertTrue(!FlashKV.execute(engine, "quit", out), "quit should return false");
             Asserts.assertTrue(buffer.toString(StandardCharsets.UTF_8).contains("bye"), "missing bye on quit");
+        });
+    }
+
+    private static void testQuotedKeys() throws Exception {
+        withEngine((engine, out, buffer) -> {
+
+            FlashKV.execute(engine, "put \"a b\" hello", out);
+
+            Asserts.assertArrayEquals(
+                    "hello".getBytes(StandardCharsets.UTF_8),
+                    engine.get("a b"),
+                    "quoted key should be stored correctly"
+            );
+
+            buffer.reset();
+            FlashKV.execute(engine, "get \"a b\"", out);
+
+            Asserts.assertEquals(
+                    "hello" + System.lineSeparator(),
+                    buffer.toString(StandardCharsets.UTF_8),
+                    "quoted key should be retrieved correctly"
+            );
+
+            buffer.reset();
+            FlashKV.execute(engine, "scan \"a b\" \"a b\"", out);
+
+            Asserts.assertTrue(
+                    buffer.toString(StandardCharsets.UTF_8).contains("a b = hello"),
+                    "scan should support quoted keys"
+            );
+
+            Asserts.assertTrue(
+                    buffer.toString(StandardCharsets.UTF_8).contains("(1 entries)"),
+                    "scan should return exactly one entry"
+            );
+
+            buffer.reset();
+            FlashKV.execute(engine, "del \"a b\"", out);
+
+            Asserts.assertNull(
+                    engine.get("a b"),
+                    "quoted key should be deleted correctly"
+            );
+            buffer.reset();
+            FlashKV.execute(engine, "put \"a  b\" 1", out);
+
+            Asserts.assertArrayEquals(
+                    "1".getBytes(StandardCharsets.UTF_8),
+                    engine.get("a  b"),
+                    "quoted key should preserve both spaces"
+            );
+
+            Asserts.assertNull(
+                    engine.get("a b"),
+                    "double spaces must not be collapsed"
+            );
+            buffer.reset();
+            FlashKV.execute(engine, "put \" \" 2", out);
+
+            Asserts.assertArrayEquals(
+                    "2".getBytes(StandardCharsets.UTF_8),
+                    engine.get(" "),
+                    "space-only quoted key should be accepted"
+            );
+
+            buffer.reset();
+            FlashKV.execute(engine, "get \" \"", out);
+
+            Asserts.assertEquals(
+                    "2" + System.lineSeparator(),
+                    buffer.toString(StandardCharsets.UTF_8),
+                    "space-only quoted key should be retrievable"
+            );
+        });
+    }
+
+    private static void testPutPreservesValue() throws Exception {
+        withEngine((engine, out, buffer) -> {
+
+            String expected = "say  \"hello world\"";
+
+            FlashKV.execute(engine, "put k " + expected, out);
+
+            Asserts.assertArrayEquals(
+                    expected.getBytes(StandardCharsets.UTF_8),
+                    engine.get("k"),
+                    "put should preserve double spaces and quotes"
+            );
         });
     }
 

@@ -29,6 +29,8 @@ public final class FlashKV {
               compact            - Compact storage
               help               - Show available commands
               exit / quit        - Exit FlashKV
+              Keys containing spaces must be enclosed in double quotes.
+              Example: put "my key" hello world
             """;
 
     public static void main(String[] args) throws Exception {
@@ -86,50 +88,85 @@ public final class FlashKV {
         return 0;
     }
 
+    private record ParsedKey(String key, String rest) {}
+
+    private static ParsedKey parseKey(String input) {
+        input = input.stripLeading();
+
+        if (input.isEmpty()) {
+            return null;
+        }
+
+        if (input.startsWith("\"")) {
+            int end = input.indexOf('"', 1);
+
+            if (end == -1) {
+                return null;
+            }
+
+            if (end + 1 < input.length()
+                    && !Character.isWhitespace(input.charAt(end + 1))) {
+                return null;
+            }
+
+            String key = input.substring(1, end);
+            String rest = input.substring(end + 1).stripLeading();
+
+            return new ParsedKey(key, rest);
+        }
+
+        int end = 0;
+
+        while (end < input.length()
+                && !Character.isWhitespace(input.charAt(end))) {
+            end++;
+        }
+
+        return new ParsedKey(
+                input.substring(0, end),
+                input.substring(end).stripLeading()
+        );
+    }
+
     public static boolean execute(LSMEngine engine, String line, PrintStream out) throws Exception {
         String[] parts = line.trim().split("\\s+", 2);
         String command = parts[0].toLowerCase();
         switch (command) {
             case "put" -> {
-                if (parts.length < 2) {
+                ParsedKey parsed = parseKey(parts.length < 2 ? "" : parts[1]);
+                if (parsed == null || parsed.rest().isBlank()) {
                     out.println("Usage: put <key> <value>");
                     break;
                 }
-                String[] keyValue = parts[1].split("\\s+", 2);
-                if (keyValue.length < 2 || keyValue[0].isBlank() || keyValue[1].isBlank()) {
-                    out.println("Usage: put <key> <value>");
-                    break;
-                }
-                engine.put(keyValue[0], keyValue[1].getBytes(StandardCharsets.UTF_8));
+                engine.put(parsed.key(), parsed.rest().getBytes(StandardCharsets.UTF_8));
                 out.println("ok");
             }
             case "get" -> {
-                if (parts.length < 2 || parts[1].isBlank()) {
+                ParsedKey parsed = parseKey(parts.length < 2 ? "" : parts[1]);
+                if (parsed == null || !parsed.rest().isEmpty()) {
                     out.println("Usage: get <key>");
                     break;
                 }
-                byte[] value = engine.get(parts[1].trim());
+                byte[] value = engine.get(parsed.key());
                 out.println(value == null ? "(nil)" : new String(value, StandardCharsets.UTF_8));
             }
             case "del" -> {
-                if (parts.length < 2 || parts[1].isBlank()) {
+                ParsedKey parsed = parseKey(parts.length < 2 ? "" : parts[1]);
+                if (parsed == null || !parsed.rest().isEmpty()) {
                     out.println("Usage: del <key>");
                     break;
                 }
-                engine.delete(parts[1].trim());
+                engine.delete(parsed.key());
                 out.println("ok");
             }
             case "scan" -> {
-                if (parts.length < 2) {
+                ParsedKey from = parseKey(parts.length < 2 ? "" : parts[1]);
+                ParsedKey to = from == null ? null : parseKey(from.rest());
+                if (to == null || !to.rest().isEmpty()) {
                     out.println("Usage: scan <from> <to>");
                     break;
                 }
-                String[] range = parts[1].split("\\s+", 2);
-                if (range.length < 2 || range[0].isBlank() || range[1].isBlank()) {
-                    out.println("Usage: scan <from> <to>");
-                    break;
-                }
-                List<Entry> entries = engine.scan(range[0], range[1]);
+                List<Entry> entries = engine.scan(from.key(), to.key());
                 for (Entry entry : entries) {
                     out.println(entry.key() + " = " + new String(entry.value(), StandardCharsets.UTF_8));
                 }
