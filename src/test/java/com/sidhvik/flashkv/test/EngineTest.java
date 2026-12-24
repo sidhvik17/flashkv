@@ -41,6 +41,11 @@ public final class EngineTest {
         failedOpenReleasesTheLockAndEveryTable();
         failedOpenAfterTheTablesLoadReleasesEverything();
         tablesNamedInTheComputersDigitsStillLoad();
+        repeatedOverwritesKeepWalBounded();
+        explicitWalLimitTriggersFlush();
+        defaultWalLimitPreservesMemtableFlushBehaviour();
+        oversizedWalFlushesOnNextWrite();
+        negativeWalFlushBytesIsRejected();
     }
 
     private static void directoryLockRejectsSecondEngine() throws IOException {
@@ -603,6 +608,155 @@ public final class EngineTest {
             deleteRecursively(dir);
         }
     }
+
+
+    private static void repeatedOverwritesKeepWalBounded() throws IOException {
+
+        Path dir = tempDir();
+        try {
+            LSMEngine.Config config = new LSMEngine.Config();
+            config.memtableFlushBytes = 1024;
+
+            byte[] expected = new byte[100];
+            expected[0] = 19;
+
+            try (LSMEngine engine = LSMEngine.open(dir, config)) {
+                for (int i = 0; i < 20; i++) {
+                    byte[] value = new byte[100];
+                    value[0] = (byte) i;
+                    engine.put("counter", value);
+
+                    long walSize = Files.size(dir.resolve("wal.log"));
+                    assertTrue(walSize < config.memtableFlushBytes, "WAL must stay bounded after write " + i + ", actual size: " + walSize);
+                }
+                engine.closeAbruptly();
+            }
+
+            try (LSMEngine engine = LSMEngine.open(dir, config)) {
+                byte[] actual = engine.get("counter");
+                assertArrayEquals(expected, actual, "latest overwritten value survives reopen");
+            }
+        } finally {
+            deleteRecursively(dir);
+        }
+    }
+
+    private static void explicitWalLimitTriggersFlush() throws IOException {
+        Path dir = tempDir();
+        try {
+            LSMEngine.Config config = new LSMEngine.Config();
+            config.memtableFlushBytes = 1L << 20;
+            config.walFlushBytes = 1024;
+
+            try (LSMEngine engine = LSMEngine.open(dir, config)) {
+                for (int i = 0; i < 8; i++) {
+                    byte[] value = new byte[100];
+                    value[0] = (byte) i;
+                    engine.put("counter", value);
+                }
+
+                assertEquals(984L, Files.size(dir.resolve("wal.log")), "WAL size before reaching threshold");
+                assertEquals(0L, tableCount(dir), "WAL must not trigger premature flush");
+                engine.put("counter", new byte[100]);
+                assertEquals(0L, Files.size(dir.resolve("wal.log")), "WAL must rotate after reaching explicit threshold");
+                assertEquals(1L, tableCount(dir), "explicit WAL threshold triggers memtable flush");
+                engine.put("counter", new byte[100]);
+                assertEquals(123L, Files.size(dir.resolve("wal.log")), "WAL starts accumulating again after rotation");
+            }
+        } finally {
+            deleteRecursively(dir);
+        }
+    }
+
+    private static void defaultWalLimitPreservesMemtableFlushBehaviour() throws IOException {
+        Path dir = tempDir();
+        try {
+            LSMEngine.Config config = new LSMEngine.Config();
+            config.memtableFlushBytes = 2L << 20;
+            // Default WAL limit is used (no explicit walFlushBytes set)
+
+            byte[] value = new byte[100];
+
+            int entrySize = 9 + value.length + 64;
+            long entriesToFlush = Math.ceilDiv(config.memtableFlushBytes, entrySize);
+
+            try (LSMEngine engine = LSMEngine.open(dir, config)) {
+                for (int i = 0; i < entriesToFlush - 1; i++) {
+                    engine.put(key(i), value);
+                }
+
+                assertEquals(0L, tableCount(dir), "default WAL limit must not trigger premature flush");
+                engine.put(key((int) entriesToFlush - 1), value);
+                assertEquals(1L, tableCount(dir), "memtable threshold triggers flush");
+                assertEquals(0L, Files.size(dir.resolve("wal.log")), "WAL resets after memtable flush");
+            }
+        } finally {
+            deleteRecursively(dir);
+        }
+    }
+
+    private static void oversizedWalFlushesOnNextWrite() throws IOException {
+        Path dir = tempDir();
+
+        try {
+            LSMEngine.Config config = new LSMEngine.Config();
+            config.memtableFlushBytes = 2L << 20;
+            config.walFlushBytes = 4096;
+
+            try (LSMEngine engine = LSMEngine.open(dir, config)) {
+                for (int i = 0; i < 20; i++) {
+                    byte[] value = new byte[100];
+                    value[0] = (byte) i;
+                    engine.put("counter", value);
+                }
+
+                assertEquals(2460L, Files.size(dir.resolve("wal.log")),"WAL accumulates records before crash");
+                assertEquals(0L, tableCount(dir),"memtable has not been flushed");
+                engine.closeAbruptly();
+            }
+
+            config.walFlushBytes = 1024;
+
+            byte[] latest = new byte[100];
+            latest[0] = 20;
+
+            try (LSMEngine reopened = LSMEngine.open(dir, config)) {
+                assertEquals(2460L, Files.size(dir.resolve("wal.log")),"existing WAL survives reopening");
+                assertEquals(0L, tableCount(dir),"reopening does not trigger premature flush");
+                reopened.put("counter", latest);
+                assertEquals(0L, Files.size(dir.resolve("wal.log")), "oversized WAL triggers flush on next write");
+                assertEquals(1L, tableCount(dir), "recovered memtable is flushed to SSTable");
+                reopened.closeAbruptly();
+            }
+
+            try (LSMEngine reopened = LSMEngine.open(dir, config)) {
+                assertArrayEquals(latest, reopened.get("counter"), "latest value survives recovery and flush");
+            }
+
+        } finally {
+            deleteRecursively(dir);
+        }
+    }
+
+    private static void negativeWalFlushBytesIsRejected() throws IOException {
+        Path dir = tempDir();
+
+        try {
+            LSMEngine.Config config = new LSMEngine.Config();
+            config.walFlushBytes = -1;
+
+            boolean rejected = false;
+            try {
+                LSMEngine.open(dir, config).close();
+            } catch (IllegalArgumentException expected) {
+                rejected = true;
+            }
+            assertTrue(rejected, "negative walFlushBytes must be rejected");
+        } finally {
+            deleteRecursively(dir);
+        }
+    }
+
 
     @FunctionalInterface
     private interface IOAction {

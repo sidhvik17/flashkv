@@ -20,6 +20,7 @@ public final class WALTest {
         appendAndReplay();
         tornTailIsIgnored();
         rotateStartsFresh();
+        sizeIncludesExistingLog();
     }
 
     private static void appendAndReplay() throws IOException {
@@ -30,6 +31,7 @@ public final class WALTest {
                 wal.append("key-" + i, ("value-" + i).getBytes(StandardCharsets.UTF_8));
             }
             wal.append("key-5", null); // tombstone
+            assertEquals(Files.size(path), wal.sizeBytes(), "WAL counter matches file size");
         }
 
         Map<String, byte[]> replayed = new HashMap<>();
@@ -74,12 +76,36 @@ public final class WALTest {
         try (WriteAheadLog wal = new WriteAheadLog(path)) {
             wal.append("old", "x".getBytes(StandardCharsets.UTF_8));
             wal.rotate();
+            assertEquals(0L, wal.sizeBytes(), "rotation resets WAL size");
             wal.append("new", "y".getBytes(StandardCharsets.UTF_8));
+            assertEquals(Files.size(path), wal.sizeBytes(), "WAL counter matches file size");
         }
         List<String> keys = new ArrayList<>();
         WriteAheadLog.replay(path, (key, value) -> keys.add(key));
         assertEquals(List.of("new"), keys, "rotate discards old records");
         Files.delete(path);
+    }
+
+    private static void sizeIncludesExistingLog() throws IOException {
+        Path path = Files.createTempFile("flashkv-wal", ".log");
+
+        try {
+            try (WriteAheadLog wal = new WriteAheadLog(path)) {
+                assertEquals(0L, wal.sizeBytes(), "new WAL is empty");
+                wal.append("old", "x".getBytes(StandardCharsets.UTF_8));
+            }
+
+            long existingSize = Files.size(path);
+
+            try (WriteAheadLog wal = new WriteAheadLog(path)) {
+                assertEquals(existingSize, wal.sizeBytes(), "reopened WAL includes existing records");
+                wal.append("new", "y".getBytes(StandardCharsets.UTF_8));
+                assertEquals(Files.size(path), wal.sizeBytes(), "WAL counter matches file size after reopening and appending");
+            }
+
+        } finally {
+            Files.deleteIfExists(path);
+        }
     }
 
     private WALTest() {

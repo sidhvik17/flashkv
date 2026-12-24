@@ -34,6 +34,7 @@ public final class WriteAheadLog implements Closeable {
 
     private final Path path;
     private DataOutputStream out;
+    private long sizeBytes;
 
     public WriteAheadLog(Path path) throws IOException {
         this.path = path;
@@ -62,6 +63,7 @@ public final class WriteAheadLog implements Closeable {
         out.writeInt((int) crc.getValue());
         out.write(bytes);
         out.flush();
+        sizeBytes += 2L * Integer.BYTES + bytes.length;
     }
 
     /**
@@ -125,13 +127,20 @@ public final class WriteAheadLog implements Closeable {
         openForAppend();
     }
 
+    public long sizeBytes() {
+        return sizeBytes;
+    }
+
     @Override
     public void close() throws IOException {
         out.close();
     }
 
     private void openForAppend() throws IOException {
+        long existingSize = Files.exists(path) ? Files.size(path) : 0L;
+
         out = new DataOutputStream(
                 new BufferedOutputStream(new FileOutputStream(path.toFile(), true)));
+        sizeBytes = existingSize;
     }
 }
