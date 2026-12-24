@@ -121,7 +121,10 @@ Maven users: `mvn package` produces a runnable jar. It does not run the tests; u
 
 ## Engine configuration
 
-`LSMEngine.open(dir)` uses the defaults below. To change them, pass an `LSMEngine.Config` to `LSMEngine.open(dir, config)`. A null config or any setting below 1 causes `open` to throw `IllegalArgumentException` before creating the store directory.
+`LSMEngine.open(dir)` uses the defaults below. To change them, pass an `LSMEngine.Config` to `LSMEngine.open(dir, config)`. A null config or any setting below its minimum value causes `open`
+to throw `IllegalArgumentException` before creating the store
+directory. All settings must be at least 1, except `walFlushBytes`,
+which also accepts 0.
 
 | Setting | Default | Unit | Larger values | Smaller values |
 |---|---:|---|---|---|

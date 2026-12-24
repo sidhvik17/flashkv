@@ -42,7 +42,7 @@ import java.util.List;
  */
 public final class LSMEngine implements KVStore {
 
-    /** Engine settings for {@link LSMEngine#open(Path, Config)}. Each setting must be at least 1. */
+    /** Engine settings for {@link LSMEngine#open(Path, Config)}. */
     public static final class Config {
         /** Memtable size in bytes that triggers a flush (minimum 1). */
         public long memtableFlushBytes = 1L << 20; // 1 MiB
@@ -91,7 +91,8 @@ public final class LSMEngine implements KVStore {
     /**
      * Opens the store, checking the configuration before creating the directory.
      *
-     * @throws IllegalArgumentException if config is null or any setting is less than 1
+     * @throws IllegalArgumentException if config is null or any setting
+     *         is below its documented minimum
      */
     public static LSMEngine open(Path dir, Config config) throws IOException {
         if (config == null) {
