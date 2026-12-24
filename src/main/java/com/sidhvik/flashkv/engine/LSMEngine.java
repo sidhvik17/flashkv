@@ -218,13 +218,50 @@ public final class LSMEngine implements KVStore {
         if (closed) {
             return;
         }
-        flushMemtable();
-        wal.close();
-        for (SSTableReader table : sstables) {
-            table.close();
-        }
-        releaseDirectoryLock();
+
+        // A failed close must not retry the flush on a later call.
         closed = true;
+        Throwable failure = null;
+
+        try {
+            flushMemtable();
+        } catch (Throwable e) {
+            failure = e;
+        }
+
+        failure = closeResource(wal, failure);
+        for (SSTableReader table : sstables) {
+            failure = closeResource(table, failure);
+        }
+        failure = closeResource(dirLock, failure);
+        failure = closeResource(lockChannel, failure);
+
+        switch (failure) {
+            case null -> {}
+            case IOException e -> throw e;
+            case RuntimeException e -> throw e;
+            case Error e -> throw e;
+            default -> throw new IOException(failure);
+        }
+    }
+
+    /** Keeps the first failure and suppresses any later cleanup errors. */
+    private static Throwable closeResource(AutoCloseable resource, Throwable failure) {
+        if (resource == null) {
+            return failure;
+        }
+
+        try {
+            resource.close();
+        } catch (Throwable e) {
+            if (failure == null) {
+                return e;
+            }
+            if (failure != e) {
+                failure.addSuppressed(e);
+            }
+        }
+        return failure;
     }
 
     /**

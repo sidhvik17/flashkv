@@ -32,6 +32,7 @@ public final class EngineTest {
         compactingCleanSingleTableLeavesItAlone();
         scanMergesAllLayers();
         directoryLockRejectsSecondEngine();
+        failedCloseReleasesLockAndRecoversData();
         openRejectsInvalidConfigBeforeCreatingDirectory();
         openAcceptsMinimumConfig();
         getRejectsNullKey();
@@ -48,6 +49,47 @@ public final class EngineTest {
         deleteRejectsInvalidUnicodeKey();
         scanRejectsInvalidUnicodeBounds();
         validSurrogatePairsWorkAcrossFlush();
+    }
+
+    private static void failedCloseReleasesLockAndRecoversData() throws IOException {
+        Path dir = tempDir();
+        Path blocker = dir.resolve(String.format("sstable-%016d.db", 1));
+        byte[] value = "v".getBytes(StandardCharsets.UTF_8);
+
+        try (LSMEngine engine = LSMEngine.open(dir)) {
+            engine.put("k", value);
+
+            // A directory at the first SSTable path makes the flush fail.
+            Files.createDirectory(blocker);
+            try {
+                engine.close();
+                throw new AssertionError("close must report the flush failure");
+            } catch (IOException expected) {
+                assertTrue(expected.getMessage() != null
+                                && expected.getMessage().contains(blocker.getFileName().toString()),
+                        "close must preserve the SSTable write error");
+            }
+            Files.delete(blocker);
+
+            // Reopen first: retrying close could hide a leaked lock.
+            try (LSMEngine reopened = LSMEngine.open(dir)) {
+                assertArrayEquals(value, reopened.get("k"),
+                        "data must survive a failed close");
+
+                try {
+                    engine.get("k");
+                    throw new AssertionError("the old engine must be closed");
+                } catch (IllegalStateException expected) {
+                    // The failed close still closed the engine.
+                }
+
+                engine.close();
+                assertEquals(0L, tableCount(dir),
+                        "a second close must not retry the flush");
+            }
+        } finally {
+            deleteRecursively(dir);
+        }
     }
 
     private static void directoryLockRejectsSecondEngine() throws IOException {
