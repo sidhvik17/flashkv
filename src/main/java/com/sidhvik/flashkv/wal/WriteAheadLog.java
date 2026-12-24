@@ -134,4 +134,8 @@ public final class WriteAheadLog implements Closeable {
         out = new DataOutputStream(
                 new BufferedOutputStream(new FileOutputStream(path.toFile(), true)));
     }
+
+    public long sizeBytes() throws IOException {
+        return Files.size(path);
+    }
 }

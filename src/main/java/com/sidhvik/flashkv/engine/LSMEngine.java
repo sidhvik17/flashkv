@@ -189,13 +189,16 @@ public final class LSMEngine implements KVStore {
         }
     }
 
-    public synchronized String stats() {
+    public synchronized String stats() throws IOException {
         long sstableEntries = 0;
+        long sstableBytes = 0;
         for (SSTableReader table : sstables) {
             sstableEntries += table.entryCount();
+            sstableBytes += Files.size(table.path());
         }
         return "memtable: " + memtable.count() + " entries / " + memtable.sizeBytes() + " bytes"
-                + " | sstables: " + sstables.size() + " (" + sstableEntries + " entries)"
+                + " | sstables: " + sstables.size() + " (" + sstableEntries + " entries) / " + sstableBytes + " bytes"
+                + " | wal: " + wal.sizeBytes() + " bytes"
                 + " | cache: " + cache.size() + " entries";
     }
 

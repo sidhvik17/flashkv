@@ -27,6 +27,8 @@ public final class EngineTest {
         flushedDataSurvivesReopen();
         deleteShadowsOlderSSTable();
         compactionShrinksTablesAndKeepsData();
+        compactionReducesSSTableBytes();
+        statsReportsWalBytes();
         compactingSingleTableDropsTombstones();
         compactionKeepsNoEmptyTable();
         compactingCleanSingleTableLeavesItAlone();
@@ -260,6 +262,57 @@ public final class EngineTest {
             deleteRecursively(dir);
         }
     }
+
+    private static void compactionReducesSSTableBytes() throws IOException {
+        Path dir = tempDir();
+
+        try (LSMEngine engine = LSMEngine.open(dir)) {
+            for (int i = 0; i < 2; i++) {
+                for (int j = 0; j < 2000; j++) {
+                    engine.put(key(j), value(i + j));
+                }
+                engine.flush();
+            }
+            long bytesBefore = extractSSTableBytes(engine.stats());
+            engine.compact();
+            long bytesAfter = extractSSTableBytes(engine.stats());
+
+            assertTrue(bytesBefore > bytesAfter,
+                    "Compaction should reduce the total SSTable size");
+        } finally {
+            deleteRecursively(dir);
+        }
+    }
+
+    private static void statsReportsWalBytes() throws IOException {
+        Path dir = tempDir();
+
+        try (LSMEngine engine = LSMEngine.open(dir)) {
+
+            assertTrue(engine.stats().contains("wal: 0 bytes"), "WAL should be empty initially");
+
+            engine.put(key(1), value(1));
+            long expectedBytes = Files.size(dir.resolve("wal.log"));
+            assertTrue(expectedBytes>0,"WAL should contain data after put");
+            assertTrue(engine.stats().contains("wal: "+expectedBytes+" bytes"),"Stats should display the correct WAL size");
+
+            engine.flush();
+            assertTrue(engine.stats().contains("wal: 0 bytes"), "WAL should be empty after flush");
+
+        } finally {
+            deleteRecursively(dir);
+        }
+    }
+
+    private static long extractSSTableBytes(String stats) {
+        String[] sections = stats.split("\\|");
+        String[] sstableParts = sections[1].split("/");
+        String byteText = sstableParts[1].trim().split(" ")[0];
+
+        return Long.parseLong(byteText);
+
+    }
+
 
     private static void compactingSingleTableDropsTombstones() throws IOException {
         Path dir = tempDir();
