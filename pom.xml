@@ -32,11 +32,12 @@
                             <goal>exec</goal>
                         </goals>
                         <configuration>
-                            <executable>java</executable>
+                            <!-- Use the JVM that Maven runs on, not whichever java is first on PATH. -->
+                            <executable>${java.home}/bin/java</executable>
                             <classpathScope>test</classpathScope>
                             <arguments>
                                 <argument>-classpath</argument>
-                                <argument>${project.build.testOutputDirectory}${path.separator}${project.build.outputDirectory}</argument>
+                                <classpath/>
                                 <argument>com.sidhvik.flashkv.test.TestRunner</argument>
                             </arguments>
                         </configuration>
