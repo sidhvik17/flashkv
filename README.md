@@ -117,7 +117,7 @@ Sidhvik
 > stats
 ```
 
-Maven users: `mvn package` produces a runnable jar. It does not run the tests; use the command above.
+Maven users: `mvn package` runs the same `TestRunner` in its own JVM during the `test` phase (via `exec-maven-plugin`). If a test fails, the build fails and no jar is produced. When the tests pass, it produces a runnable jar. The plugin is a build-time dependency only; FlashKV has no runtime dependency.
 
 ## Engine configuration
 

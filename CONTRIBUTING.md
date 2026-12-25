@@ -22,6 +22,8 @@ java -cp out com.sidhvik.flashkv.test.TestRunner
 
 The tests take a few seconds. When everything is fine, the last line says that all test suites passed.
 
+With Maven, `mvn package` runs the same `TestRunner` in its own JVM during the `test` phase and fails the build if a test fails. A failing test means no jar is built.
+
 ## Pick an issue
 
 - Comment on the issue you want and wait until it is assigned to you. One open issue per person.
