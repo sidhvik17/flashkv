@@ -49,7 +49,7 @@ public final class LSMEngine implements KVStore {
 
         /**
          * WAL size that triggers a memtable flush, in bytes.
-         * Zero uses the configured memtable flush threshold.
+         * Zero uses four times the configured memtable flush threshold.
          * Negative values are not allowed.
          */
         public long walFlushBytes = 0;
@@ -103,7 +103,7 @@ public final class LSMEngine implements KVStore {
         requirePositive("cacheCapacity", config.cacheCapacity);
 
         if (config.walFlushBytes < 0) {
-            throw new IllegalArgumentException("walFlushBytes must be non-negative");
+            throw new IllegalArgumentException("walFlushBytes must be at least 0: " + config.walFlushBytes);
         }
 
         Files.createDirectories(dir);
@@ -399,12 +399,15 @@ public final class LSMEngine implements KVStore {
         wal = new WriteAheadLog(walPath);
     }
 
-    private long effectiveWalFlushBytes() {
-        return config.walFlushBytes == 0 ? config.memtableFlushBytes : config.walFlushBytes;
+    private boolean walFlushThresholdReached() {
+        if (config.walFlushBytes == 0) {
+            return wal.sizeBytes() / 4 >= config.memtableFlushBytes;
+        }
+        return wal.sizeBytes() >= config.walFlushBytes;
     }
 
     private void maybeFlush() throws IOException {
-        if (memtable.sizeBytes() >= config.memtableFlushBytes || wal.sizeBytes() >= effectiveWalFlushBytes()) {
+        if (memtable.sizeBytes() >= config.memtableFlushBytes || walFlushThresholdReached()) {
             flushMemtable();
         }
     }

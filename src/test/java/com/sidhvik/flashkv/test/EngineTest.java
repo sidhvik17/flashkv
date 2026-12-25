@@ -873,7 +873,7 @@ public final class EngineTest {
         }
         LSMEngine.Config config = new LSMEngine.Config();
         config.walFlushBytes = -1;
-        assertInvalidConfig(config, "walFlushBytes must be non-negative");
+        assertInvalidConfig(config, "walFlushBytes must be at least 0: " + config.walFlushBytes);
 
         assertInvalidConfig(null, "config is null");
     }
@@ -1087,16 +1087,16 @@ public final class EngineTest {
             config.memtableFlushBytes = 1024;
 
             byte[] expected = new byte[100];
-            expected[0] = 19;
+            expected[0] = 99;
 
             try (LSMEngine engine = LSMEngine.open(dir, config)) {
-                for (int i = 0; i < 20; i++) {
+                for (int i = 0; i < 100; i++) {
                     byte[] value = new byte[100];
                     value[0] = (byte) i;
                     engine.put("counter", value);
 
                     long walSize = Files.size(dir.resolve("wal.log"));
-                    assertTrue(walSize < config.memtableFlushBytes, "WAL must stay bounded after write " + i + ", actual size: " + walSize);
+                    assertTrue(walSize / 4 < config.memtableFlushBytes, "WAL must stay bounded after write " + i + ", actual size: " + walSize);
                 }
                 engine.closeAbruptly();
             }
@@ -1146,7 +1146,7 @@ public final class EngineTest {
 
             byte[] value = new byte[100];
 
-            int entrySize = 9 + value.length + 64;
+            int entrySize = key(0).getBytes(StandardCharsets.UTF_8).length + value.length + 64;
             long entriesToFlush = Math.ceilDiv(config.memtableFlushBytes, entrySize);
 
             try (LSMEngine engine = LSMEngine.open(dir, config)) {
