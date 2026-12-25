@@ -169,7 +169,7 @@ src/test/java/ zero-dependency test suite
 
 ## Contributing
 
-New contributors are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) has the setup and the rules, and the [open issues](https://github.com/sidhvik17/flashkv/issues) are marked by level.
+New contributors are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) has the setup and the rules, and the [open issues](https://github.com/sidhvik17/flashkv/issues) are marked by level. FlashKV takes part in [Social Winter of Code](https://www.swoc.in/) Season 7, from 1 January to 30 March 2027.
 
 ## License
 
