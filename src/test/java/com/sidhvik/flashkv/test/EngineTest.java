@@ -1089,6 +1089,7 @@ public final class EngineTest {
             byte[] expected = new byte[100];
             expected[0] = 99;
 
+            long largest = 0;
             try (LSMEngine engine = LSMEngine.open(dir, config)) {
                 for (int i = 0; i < 100; i++) {
                     byte[] value = new byte[100];
@@ -1097,9 +1098,13 @@ public final class EngineTest {
 
                     long walSize = Files.size(dir.resolve("wal.log"));
                     assertTrue(walSize / 4 < config.memtableFlushBytes, "WAL must stay bounded after write " + i + ", actual size: " + walSize);
+                    largest = Math.max(largest, walSize);
                 }
                 engine.closeAbruptly();
             }
+
+            assertTrue(largest > 3 * config.memtableFlushBytes,
+                    "the default limit is four times memtableFlushBytes, largest log: " + largest);
 
             try (LSMEngine engine = LSMEngine.open(dir, config)) {
                 byte[] actual = engine.get("counter");

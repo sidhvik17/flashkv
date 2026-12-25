@@ -4,7 +4,7 @@
 
 **An embedded, persistent key-value storage engine built from first principles in pure Java — zero dependencies.**
 
-FlashKV is a from-scratch implementation of the **Log-Structured Merge-tree (LSM-tree)** — the storage architecture that powers RocksDB, LevelDB, Apache Cassandra, ScyllaDB, HBase, and InfluxDB. Every data structure inside is hand-rolled: no `TreeMap`, no `LinkedHashMap`, no libraries. Just the algorithms, implemented carefully, tested, and benchmarked.
+FlashKV is a from-scratch implementation of the **Log-Structured Merge-tree (LSM-tree)** — the storage architecture that powers RocksDB, LevelDB, Apache Cassandra, ScyllaDB, HBase, and InfluxDB. The core data structures are hand-rolled: no `TreeMap`, no `LinkedHashMap`, no libraries. Just the algorithms, implemented carefully, tested, and benchmarked.
 
 ```
 writes       :  ~40,000 ops/s   p50 9.1 µs    p99 56.8 µs
@@ -23,7 +23,7 @@ The LSM-tree resolves the tension by **never modifying data in place**:
 
 1. Writes go to an append-only log (sequential) and a sorted in-memory buffer.
 2. The buffer periodically flushes to disk as an immutable sorted file.
-3. A background merge process compacts files, discarding overwritten and deleted data.
+3. A merge process compacts files, discarding overwritten and deleted data.
 
 Every write the engine ever performs is sequential. That is why Cassandra can ingest millions of events per second, and it is exactly what FlashKV implements end to end.
 
@@ -37,7 +37,7 @@ Every write the engine ever performs is sequential. That is why Cassandra can in
                      ▼                                              ▼
               ② Skip-list memtable  ◄───────────────────── ② memtable lookup
                      │  (sorted, O(log n))                          │ miss
-                     │ full?                                        ▼
+                     │ memtable or WAL full?                        ▼
                      ▼                                     ③ SSTables, newest → oldest:
               ③ flush: immutable SSTable                        bloom filter  ── "definitely absent"? skip file
                  [data | sparse index | bloom | footer]          sparse index ── binary search
@@ -62,7 +62,7 @@ Every write the engine ever performs is sequential. That is why Cassandra can in
 | Durability | **Write-ahead log** with CRC32-framed records | O(1) append | Crash mid-write? Replay restores every record before the torn one and stops there |
 | Range scans | **Merge iterators** across all layers | O(result · log k) | One sorted, deduplicated view over memtable + every SSTable |
 
-## Crash safety (tested, not claimed)
+## Crash safety
 
 - Every mutation hits the WAL **before** the memtable; the test suite simulates a crash (handles dropped, no flush) and verifies puts *and* deletes survive reopen via WAL replay.
 - WAL records are CRC32-framed; a torn write at the tail is detected and skipped — verified by a test that appends a garbage half-record.
@@ -99,7 +99,7 @@ javac -d out $(find src -name '*.java')
 # compile in Windows PowerShell
 javac -d out (Get-ChildItem src -Recurse -Filter *.java).FullName
 
-# run the test suite (skip list, bloom filter, LRU, WAL, SSTable, engine + crash recovery + locking, REPL)
+# run the test suite (skip list, bloom filter, LRU, WAL, SSTable, engine + crash recovery + locking, benchmark arguments, REPL)
 java -cp out com.sidhvik.flashkv.test.TestRunner
 
 # run the benchmark
@@ -121,16 +121,16 @@ Maven users: `mvn package` produces a runnable jar. It does not run the tests; u
 
 ## Engine configuration
 
-`LSMEngine.open(dir)` uses the defaults below. To change them, pass an `LSMEngine.Config` to `LSMEngine.open(dir, config)`. A null config or any setting below its minimum value causes `open` to throw `IllegalArgumentException` before creating the store directory. All settings must be at least 1,except `walFlushBytes`,  which also accepts 0.
+`LSMEngine.open(dir)` uses the defaults below. To change them, pass an `LSMEngine.Config` to `LSMEngine.open(dir, config)`. A null config or any setting below its minimum value causes `open` to throw `IllegalArgumentException` before creating the store directory. All settings must be at least 1, except `walFlushBytes`, which also accepts 0.
 
 | Setting | Default | Unit | Larger values | Smaller values |
 |---|---:|---|---|---|
-| `memtableFlushBytes` |                         1,048,576 (1 MiB) | bytes | Buffer more data in memory and flush less often | Use less memory and flush more often |
-| `compactionThreshold` |                                         4 | SSTables | Merge less often, leaving more tables for reads to check | Merge more often. At 1, every flush compacts the store to at most one table |
-| `cacheCapacity` |                                    10,000 | entries | Keep more keys in memory and reduce cache misses | Use less memory and evict entries sooner |
+| `memtableFlushBytes` | 1,048,576 (1 MiB) | bytes | Buffer more data in memory and flush less often | Use less memory and flush more often |
+| `compactionThreshold` | 4 | SSTables | Merge less often, leaving more tables for reads to check | Merge more often. At 1, every flush compacts the store to at most one table |
+| `cacheCapacity` | 10,000 | entries | Keep more keys in memory and reduce cache misses | Use less memory and evict entries sooner |
 | `walFlushBytes` | 0 (uses 4 × `memtableFlushBytes`) | bytes | Allow a larger WAL before flushing | Trigger earlier flushes, limiting WAL growth and recovery work |
 
-A value of 0 for `walFlushBytes` uses four times the configured `memtableFlushBytes` as the WAL flush threshold. A flush occurs when either threshold is reached.
+A value of 0 for `walFlushBytes` uses four times the configured `memtableFlushBytes` as the WAL flush threshold. After each write, a flush occurs when either threshold is reached.
 
 For large byte counts, use a `long` literal. For example, `4L << 30` gives 4 GiB, while `4 << 30` overflows to zero before assignment.
 

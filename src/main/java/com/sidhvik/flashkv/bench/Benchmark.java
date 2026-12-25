@@ -18,7 +18,7 @@ import java.util.stream.Stream;
  *   1. writes      — N puts with ~100-byte values (exercises WAL, memtable,
  *                    flushes and compactions)
  *   2. random hits — N gets of existing keys (cache + bloom + sparse index)
- *   3. misses      — N/10 gets of absent keys (bloom filter fast path)
+ *   3. misses      — N/10 gets of absent keys, at least 1 (bloom filter fast path)
  */
 public final class Benchmark {
 
