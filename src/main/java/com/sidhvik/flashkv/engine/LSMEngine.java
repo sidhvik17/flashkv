@@ -217,13 +217,16 @@ public final class LSMEngine implements KVStore {
         }
     }
 
-    public synchronized String stats() {
+    public synchronized String stats() throws IOException {
         long sstableEntries = 0;
+        long sstableBytes = 0;
         for (SSTableReader table : sstables) {
             sstableEntries += table.entryCount();
+            sstableBytes += Files.size(table.path());
         }
         return "memtable: " + memtable.count() + " entries / " + memtable.sizeBytes() + " bytes"
-                + " | sstables: " + sstables.size() + " (" + sstableEntries + " entries)"
+                + " | sstables: " + sstables.size() + " (" + sstableEntries + " entries) / " + sstableBytes + " bytes"
+                + " | wal: " + wal.sizeBytes() + " bytes"
                 + " | cache: " + cache.size() + " entries";
     }
 
@@ -232,13 +235,50 @@ public final class LSMEngine implements KVStore {
         if (closed) {
             return;
         }
-        flushMemtable();
-        wal.close();
-        for (SSTableReader table : sstables) {
-            table.close();
-        }
-        releaseDirectoryLock();
+
+        // A failed close must not retry the flush on a later call.
         closed = true;
+        Throwable failure = null;
+
+        try {
+            flushMemtable();
+        } catch (Throwable e) {
+            failure = e;
+        }
+
+        failure = closeResource(wal, failure);
+        for (SSTableReader table : sstables) {
+            failure = closeResource(table, failure);
+        }
+        failure = closeResource(dirLock, failure);
+        failure = closeResource(lockChannel, failure);
+
+        switch (failure) {
+            case null -> {}
+            case IOException e -> throw e;
+            case RuntimeException e -> throw e;
+            case Error e -> throw e;
+            default -> throw new IOException(failure);
+        }
+    }
+
+    /** Keeps the first failure and suppresses any later cleanup errors. */
+    private static Throwable closeResource(AutoCloseable resource, Throwable failure) {
+        if (resource == null) {
+            return failure;
+        }
+
+        try {
+            resource.close();
+        } catch (Throwable e) {
+            if (failure == null) {
+                return e;
+            }
+            if (failure != e) {
+                failure.addSuppressed(e);
+            }
+        }
+        return failure;
     }
 
     /**
@@ -305,6 +345,14 @@ public final class LSMEngine implements KVStore {
     }
 
     private void loadSSTables() throws IOException {
+        // A table still being written when the process died. Nothing is lost: for a flush the
+        // WAL still holds its data, and for a compaction the older tables still do.
+        try (DirectoryStream<Path> stream = Files.newDirectoryStream(
+                dir, SSTABLE_PREFIX + "*" + SSTABLE_SUFFIX + SSTableWriter.TEMP_SUFFIX)) {
+            for (Path leftover : stream) {
+                Files.deleteIfExists(leftover);
+            }
+        }
         List<Path> files = new ArrayList<>();
         try (DirectoryStream<Path> stream = Files.newDirectoryStream(dir, SSTABLE_PREFIX + "*" + SSTABLE_SUFFIX)) {
             stream.forEach(files::add);
@@ -347,7 +395,7 @@ public final class LSMEngine implements KVStore {
 
     private void recoverFromWal() throws IOException {
         Path walPath = dir.resolve(WAL_FILE);
-        WriteAheadLog.replay(walPath, (key, value) -> memtable.put(key, value));
+        WriteAheadLog.recover(walPath, (key, value) -> memtable.put(key, value));
         wal = new WriteAheadLog(walPath);
     }
 

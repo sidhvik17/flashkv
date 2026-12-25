@@ -20,6 +20,7 @@ public final class WALTest {
         appendAndReplay();
         payloadSizeLimit();
         tornTailIsIgnored();
+        failedRecoveryLeavesLogAlone();
         rotateStartsFresh();
         sizeIncludesExistingLog();
     }
@@ -92,10 +93,37 @@ public final class WALTest {
             out.write(new byte[]{0, 0, 0, 50, 1, 2, 3, 4, 5});
         }
 
+        byte[] before = Files.readAllBytes(path);
         int count = WriteAheadLog.replay(path, (key, value) -> {
         });
+        assertArrayEquals(before, Files.readAllBytes(path), "plain replay leaves the torn tail alone");
         assertEquals(10, count, "torn tail record must be skipped, intact records kept");
         Files.delete(path);
+    }
+
+    private static void failedRecoveryLeavesLogAlone() throws IOException {
+        Path path = Files.createTempFile("flashkv-wal", ".log");
+        try {
+            try (WriteAheadLog wal = new WriteAheadLog(path)) {
+                wal.append("first", new byte[]{1});
+                wal.append("second", new byte[]{2});
+            }
+            byte[] before = Files.readAllBytes(path);
+            IllegalStateException failure = new IllegalStateException("consumer failed");
+            try {
+                WriteAheadLog.recover(path, (key, value) -> {
+                    if (key.equals("second")) {
+                        throw failure;
+                    }
+                });
+                throw new AssertionError("recovery swallowed the failure");
+            } catch (IllegalStateException e) {
+                assertTrue(e == failure, "propagate the original failure");
+            }
+            assertArrayEquals(before, Files.readAllBytes(path), "failed recovery preserves the log");
+        } finally {
+            Files.deleteIfExists(path);
+        }
     }
 
     private static void rotateStartsFresh() throws IOException {

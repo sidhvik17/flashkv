@@ -10,9 +10,11 @@ import java.io.EOFException;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.util.function.BiConsumer;
 import java.util.zip.CRC32;
 
@@ -77,10 +79,20 @@ public final class WriteAheadLog implements Closeable {
      * torn or corrupt record. Returns the number of records replayed.
      */
     public static int replay(Path path, BiConsumer<String, byte[]> consumer) throws IOException {
-        if (!Files.exists(path)) {
+        return replay(path, consumer, false);
+    }
+
+    /** Replay and remove any torn or corrupt tail before the engine opens the log for append. */
+    public static void recover(Path path, BiConsumer<String, byte[]> consumer) throws IOException {
+        replay(path, consumer, true);
+    }
+
+    private static int replay(Path path, BiConsumer<String, byte[]> consumer, boolean repair) throws IOException {
+        if (Files.notExists(path)) {
             return 0;
         }
         int replayed = 0;
+        long validBytes = 0;
         try (DataInputStream in = new DataInputStream(
                 new BufferedInputStream(new FileInputStream(path.toFile())))) {
             while (true) {
@@ -118,6 +130,13 @@ public final class WriteAheadLog implements Closeable {
                 }
                 consumer.accept(new String(keyBytes, StandardCharsets.UTF_8), value);
                 replayed++;
+                // Buffered reads can run ahead. Count only the length, CRC and payload we accepted.
+                validBytes += 2L * Integer.BYTES + length;
+            }
+        }
+        if (repair && validBytes < Files.size(path)) {
+            try (FileChannel channel = FileChannel.open(path, StandardOpenOption.WRITE)) {
+                channel.truncate(validBytes);
             }
         }
         return replayed;
@@ -148,5 +167,9 @@ public final class WriteAheadLog implements Closeable {
         out = new DataOutputStream(
                 new BufferedOutputStream(new FileOutputStream(path.toFile(), true)));
         sizeBytes = existingSize;
+    }
+
+    public long sizeBytes() throws IOException {
+        return Files.size(path);
     }
 }
