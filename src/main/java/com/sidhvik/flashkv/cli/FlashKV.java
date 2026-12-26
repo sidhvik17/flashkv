@@ -8,6 +8,7 @@ import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Locale;
 import java.util.Scanner;
 
 /** Interactive REPL over the engine. Usage: java ... FlashKV [dataDir] */
@@ -130,7 +131,7 @@ public final class FlashKV {
 
     public static boolean execute(LSMEngine engine, String line, PrintStream out) throws Exception {
         String[] parts = line.trim().split("\\s+", 2);
-        String command = parts[0].toLowerCase();
+        String command = parts[0].toLowerCase(Locale.ROOT);
         switch (command) {
             case "put" -> {
                 ParsedKey parsed = parseKey(parts.length < 2 ? "" : parts[1]);
