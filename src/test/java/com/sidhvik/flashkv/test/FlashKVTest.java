@@ -7,6 +7,7 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.PrintStream;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
@@ -35,6 +36,8 @@ public final class FlashKVTest {
         testValidFlow();
         testQuotedKeys();
         testPutPreservesValue();
+        testTextValuesPrintAsBefore();
+        testNonTextValuesPrintAsHex();
     }
 
     private static void testHelpOptions() throws Exception {
@@ -374,6 +377,39 @@ public final class FlashKVTest {
         });
     }
 
+        private static void testTextValuesPrintAsBefore() throws Exception {
+        String[] values = {"hello", "\u0928\u092e\u0938\u094d\u0924\u0947", "\uD83D\uDE00", "a\tb", ""};
+        for (String value : values) {
+            assertShownAs(value.getBytes(StandardCharsets.UTF_8), value);
+        }
+    }
+
+    private static void testNonTextValuesPrintAsHex() throws Exception {
+        assertShownAs(ByteBuffer.allocate(8).putLong(200).array(), "(8 bytes) 0x00000000000000c8");
+        assertShownAs(ByteBuffer.allocate(8).putLong(201).array(), "(8 bytes) 0x00000000000000c9");
+        assertShownAs("a\nb".getBytes(StandardCharsets.UTF_8), "(3 bytes) 0x610a62");
+        assertShownAs(new byte[] {0x1b, '[', '2', 'J'}, "(4 bytes) 0x1b5b324a");
+        assertShownAs(new byte[64], "(64 bytes) 0x" + "00".repeat(64));
+        assertShownAs(new byte[65], "(65 bytes) 0x" + "00".repeat(64) + "...");
+    }
+
+    private static void assertShownAs(byte[] value, String expected) throws Exception {
+        withEngine((engine, out, buffer) -> {
+            engine.put("k", value);
+
+            FlashKV.execute(engine, "get k", out);
+            Asserts.assertEquals(expected + System.lineSeparator(), buffer.toString(StandardCharsets.UTF_8),
+                    "get should show the value correctly");
+
+            buffer.reset();
+            FlashKV.execute(engine, "scan k k", out);
+            Asserts.assertEquals(
+                    "k = " + expected + System.lineSeparator() + "(1 entries)" + System.lineSeparator(),
+                    buffer.toString(StandardCharsets.UTF_8),
+                    "scan should show the value correctly");
+        });
+    }
+    
     private static void testValidFlow() throws Exception {
         withEngine((engine, out, buffer) -> {
             Asserts.assertTrue(FlashKV.execute(engine, "put alpha beta", out), "put failed");
