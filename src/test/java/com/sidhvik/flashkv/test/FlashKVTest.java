@@ -409,7 +409,7 @@ public final class FlashKVTest {
                     "scan should show the value correctly");
         });
     }
-    
+
     private static void testValidFlow() throws Exception {
         withEngine((engine, out, buffer) -> {
             Asserts.assertTrue(FlashKV.execute(engine, "put alpha beta", out), "put failed");
