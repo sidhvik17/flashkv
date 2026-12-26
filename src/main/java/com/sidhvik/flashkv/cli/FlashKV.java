@@ -5,8 +5,11 @@ import com.sidhvik.flashkv.engine.LSMEngine;
 
 import java.io.InputStream;
 import java.io.PrintStream;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Scanner;
 
@@ -32,6 +35,8 @@ public final class FlashKV {
               Keys containing spaces must be enclosed in double quotes.
               Example: put "my key" hello world
             """;
+
+    private static final int MAX_HEX_BYTES = 64;
 
     public static void main(String[] args) throws Exception {
         int exitCode = run(args, System.in, System.out, System.err);
@@ -128,6 +133,21 @@ public final class FlashKV {
         );
     }
 
+    /** Returns the value as text, or as hex if it is not valid UTF-8 or has control characters other than tab. */
+    private static String formatValue(byte[] value) {
+        try {
+            String text = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(value)).toString();
+            if (text.chars().noneMatch(c -> c != '\t' && Character.isISOControl(c))) {
+                return text;
+            }
+        } catch (CharacterCodingException e) {
+            // Not valid UTF-8, so it is shown as hex below.
+        }
+        int shown = Math.min(value.length, MAX_HEX_BYTES);
+        String hex = HexFormat.of().formatHex(value, 0, shown);
+        return "(" + value.length + " bytes) 0x" + hex + (shown < value.length ? "..." : "");
+    }
+
     public static boolean execute(LSMEngine engine, String line, PrintStream out) throws Exception {
         String[] parts = line.trim().split("\\s+", 2);
         String command = parts[0].toLowerCase();
@@ -148,7 +168,7 @@ public final class FlashKV {
                     break;
                 }
                 byte[] value = engine.get(parsed.key());
-                out.println(value == null ? "(nil)" : new String(value, StandardCharsets.UTF_8));
+                out.println(value == null ? "(nil)" : formatValue(value));
             }
             case "del" -> {
                 ParsedKey parsed = parseKey(parts.length < 2 ? "" : parts[1]);
@@ -168,7 +188,7 @@ public final class FlashKV {
                 }
                 List<Entry> entries = engine.scan(from.key(), to.key());
                 for (Entry entry : entries) {
-                    out.println(entry.key() + " = " + new String(entry.value(), StandardCharsets.UTF_8));
+                    out.println(entry.key() + " = " + formatValue(entry.value()));
                 }
                 out.println("(" + entries.size() + " entries)");
             }
