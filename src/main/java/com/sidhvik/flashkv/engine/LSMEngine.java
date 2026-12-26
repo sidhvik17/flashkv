@@ -419,7 +419,7 @@ public final class LSMEngine implements KVStore {
         long sequence = nextSequence++;
         Path file = sstablePath(sequence);
         SSTableWriter.write(file, memtable.iterator(), memtable.count());
-        sstables.add(0, SSTableReader.open(file, sequence));
+        sstables.add(0, openNewTable(file, sequence));
         memtable = new SkipListMemtable();
         // The flushed SSTable is fsynced, so the WAL covering it can go.
         wal.rotate();
@@ -444,7 +444,7 @@ public final class LSMEngine implements KVStore {
         Path outputFile = sstablePath(sequence);
         Compactor.compact(sstables, outputFile);
 
-        SSTableReader compacted = SSTableReader.open(outputFile, sequence);
+        SSTableReader compacted = openNewTable(outputFile, sequence);
         List<SSTableReader> old = new ArrayList<>(sstables);
         old.sort(Comparator.comparingLong(SSTableReader::sequence));
         sstables.clear();
@@ -480,6 +480,26 @@ public final class LSMEngine implements KVStore {
             }
         }
         return false;
+    }
+
+    /**
+     * Opens a table that was just written by a flush or compaction, deleting it if opening
+     * fails so a forgotten file cannot bring deleted keys back on a later restart. Not used
+     * when opening an existing store, where unreadable files may hold the only copy of data.
+     */
+    public static SSTableReader openNewTable(Path file, long sequence) throws IOException {
+        try {
+            return SSTableReader.open(file, sequence);
+        } catch (Throwable e) {
+            try {
+                Files.deleteIfExists(file);
+            } catch (Throwable suppressed) {
+                if (suppressed != e) {
+                    e.addSuppressed(suppressed);
+                }
+            }
+            throw e;
+        }
     }
 
     private Path sstablePath(long sequence) {

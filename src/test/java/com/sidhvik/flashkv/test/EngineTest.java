@@ -65,6 +65,7 @@ public final class EngineTest {
         flushAndCompactionLeaveNoTemporaryFile();
         failedTableWriteLeavesNoFile();
         damagedTableWithItsFinalNameStillFails();
+        failedNewTableOpenDeletesFile();
         flushWorksWhileTheThreadIsInterrupted();
     }
 
@@ -780,8 +781,42 @@ public final class EngineTest {
             }
             assertTrue(message != null && message.contains("magic"),
                     "a damaged table still gives an error: " + message);
+            assertTrue(Files.exists(dir.resolve("sstable-0000000000000099.db")),
+                    "a damaged table present at open is never deleted");
         } finally {
             deleteRecursively(dir);
+        }
+    }
+
+    private static void failedNewTableOpenDeletesFile() throws IOException {
+        for (String damage : List.of("bad magic", "negative index size")) {
+            Path dir = tempDir();
+            try {
+                Path damaged = dir.resolve("sstable-0000000000000001.db");
+                boolean badMagic = damage.equals("bad magic");
+                Files.write(damaged, damagedTable(badMagic));
+
+                Throwable caught = null;
+                try (com.sidhvik.flashkv.sstable.SSTableReader ignored = LSMEngine.openNewTable(damaged, 1)) {
+                    // must not get here
+                } catch (Throwable e) {
+                    caught = e;
+                }
+                assertNotNull(caught, "openNewTable must rethrow for " + damage);
+                if (badMagic) {
+                    assertTrue(caught instanceof IOException
+                                    && caught.getMessage() != null
+                                    && caught.getMessage().contains("magic"),
+                            "original IOException preserved for " + damage + ", got: " + caught);
+                } else {
+                    assertTrue(caught instanceof RuntimeException,
+                            "original RuntimeException preserved for " + damage + ", got: " + caught);
+                }
+                assertTrue(!Files.exists(damaged),
+                        "new table file must be deleted when opening fails for " + damage);
+            } finally {
+                deleteRecursively(dir);
+            }
         }
     }
 
