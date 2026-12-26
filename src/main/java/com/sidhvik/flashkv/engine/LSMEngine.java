@@ -15,7 +15,6 @@ import java.io.IOException;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
 import java.nio.file.DirectoryStream;
-import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
@@ -372,33 +371,8 @@ public final class LSMEngine implements KVStore {
             } catch (NumberFormatException notATable) {
                 continue;
             }
-            Path opened = file;
-            Path canonical = sstablePath(sequence);
-            if (isEntirelyOtherScriptDigits(digits) && !file.equals(canonical)) {
-                try {
-                    // Give the table its plain name, so scripts and backups find it.
-                    Files.move(file, canonical);
-                } catch (FileAlreadyExistsException sameTableAlready) {
-                    // The plain name is already taken by this sequence, so that copy is the
-                    // table and this one is left alone.
-                    continue;
-                }
-                opened = canonical;
-            }
             // Added straight away, so a damaged table later on cannot leave this one open.
-            try {
-                sstables.add(SSTableReader.open(opened, sequence));
-            } catch (IOException | RuntimeException failed) {
-                // Put the name back, so a failed open leaves the store as it was.
-                if (opened != file) {
-                    try {
-                        Files.move(opened, file);
-                    } catch (IOException undo) {
-                        failed.addSuppressed(undo);
-                    }
-                }
-                throw failed;
-            }
+            sstables.add(SSTableReader.open(file, sequence));
             nextSequence = Math.max(nextSequence, sequence + 1);
         }
         sstables.sort(Comparator.comparingLong(SSTableReader::sequence).reversed());
@@ -512,12 +486,6 @@ public final class LSMEngine implements KVStore {
 
     private Path sstablePath(long sequence) {
         return dir.resolve(String.format(Locale.ROOT, "%s%016d%s", SSTABLE_PREFIX, sequence, SSTABLE_SUFFIX));
-    }
-
-    /** True for digits such as Devanagari ones: every character is a digit, none is ASCII. */
-    private static boolean isEntirelyOtherScriptDigits(String digits) {
-        return !digits.isEmpty() && digits.codePoints()
-                .allMatch(c -> Character.isDigit(c) && (c < '0' || c > '9'));
     }
 
     private static byte[] copyValue(byte[] value) {

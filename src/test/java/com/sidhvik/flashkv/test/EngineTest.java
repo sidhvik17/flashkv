@@ -687,15 +687,15 @@ public final class EngineTest {
             assertTrue(name.equals("sstable-0000000000000001.db"),
                     "the table name must not depend on the computer's language: " + name);
 
-            // A table already named in Devanagari digits is renamed when the store opens.
+            // A table already named in Devanagari digits is loaded under its own name.
             Path other = dir.resolve("sstable-" + devanagariDigits("0000000000000001") + ".db");
             Files.move(table, other);
             try (LSMEngine reopened = LSMEngine.open(dir)) {
                 assertArrayEquals("v".getBytes(StandardCharsets.UTF_8), reopened.get("k"),
                         "a table named in other digits is read back");
             }
-            assertTrue(Files.exists(table) && !Files.exists(other),
-                    "a table named in other digits is renamed on open");
+            assertTrue(Files.exists(other) && !Files.exists(table),
+                    "a table named in other digits is opened under its own name, not renamed");
 
             Locale.setDefault(Locale.forLanguageTag("tr-TR"));
             try (LSMEngine engine = LSMEngine.open(dir)) {
@@ -731,9 +731,16 @@ public final class EngineTest {
             try (LSMEngine reopened = LSMEngine.open(dir)) {
                 assertArrayEquals("v".getBytes(StandardCharsets.UTF_8), reopened.get("k"),
                         "a store with both names still opens and reads its data");
+                assertTrue(Files.exists(plain) && Files.exists(other),
+                        "the copy under the other name is left alone when the plain name is taken");
+                reopened.delete("k");
+                reopened.flush();
+                reopened.compact();
             }
-            assertTrue(Files.exists(plain) && Files.exists(other),
-                    "the copy under the other name is left alone when the plain name is taken");
+            try (LSMEngine reopened = LSMEngine.open(dir)) {
+                assertTrue(reopened.get("k") == null,
+                        "a key deleted in a store with both names stays deleted after compaction");
+            }
         } finally {
             deleteRecursively(dir);
         }
