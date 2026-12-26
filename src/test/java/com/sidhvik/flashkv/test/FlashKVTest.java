@@ -377,7 +377,7 @@ public final class FlashKVTest {
         });
     }
 
-        private static void testTextValuesPrintAsBefore() throws Exception {
+    private static void testTextValuesPrintAsBefore() throws Exception {
         String[] values = {"hello", "\u0928\u092e\u0938\u094d\u0924\u0947", "\uD83D\uDE00", "a\tb", ""};
         for (String value : values) {
             assertShownAs(value.getBytes(StandardCharsets.UTF_8), value);

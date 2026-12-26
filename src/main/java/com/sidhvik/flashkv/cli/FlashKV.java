@@ -131,8 +131,8 @@ public final class FlashKV {
                 input.substring(0, end),
                 input.substring(end).stripLeading()
         );
-
     }
+
     /** Returns the value as text, or as hex if it is not valid UTF-8 or has control characters other than tab. */
     private static String formatValue(byte[] value) {
         try {
