@@ -20,7 +20,7 @@ import static com.sidhvik.flashkv.test.Asserts.*;
 
 public final class EngineTest {
 
-    public static void run() throws IOException {
+    public static void run() throws Exception {
         basicPutGetDelete();
         callerMutatingPutValueDoesNotChangeStore();
         callerMutatingGetValueDoesNotChangeStore();
@@ -51,7 +51,9 @@ public final class EngineTest {
         strayFileWithATableLikeNameIsIgnored();
         failedOpenReleasesTheLockAndEveryTable();
         failedOpenAfterTheTablesLoadReleasesEverything();
-        tablesNamedInTheComputersDigitsStillLoad();
+        tableNamesAndCommandsDoNotDependOnTheComputersLanguage();
+        otherDigitsCopyOfAPlainTableIsLeftAlone();
+        signedTableNameIsOpenedWithoutRenaming();
         repeatedOverwritesKeepWalBounded();
         explicitWalLimitTriggersFlush();
         defaultWalLimitPreservesMemtableFlushBehaviour();
@@ -70,7 +72,7 @@ public final class EngineTest {
 
     private static void failedCloseReleasesLockAndRecoversData() throws IOException {
         Path dir = tempDir();
-        Path blocker = dir.resolve(String.format("sstable-%016d.db", 1));
+        Path blocker = dir.resolve(String.format(Locale.ROOT, "sstable-%016d.db", 1));
         byte[] value = "v".getBytes(StandardCharsets.UTF_8);
 
         try (LSMEngine engine = LSMEngine.open(dir)) {
@@ -671,7 +673,7 @@ public final class EngineTest {
         }
     }
 
-    private static void tablesNamedInTheComputersDigitsStillLoad() throws IOException {
+    private static void tableNamesAndCommandsDoNotDependOnTheComputersLanguage() throws Exception {
         Locale before = Locale.getDefault();
         Path dir = tempDir();
         try {
@@ -680,15 +682,79 @@ public final class EngineTest {
                 engine.put("k", "v".getBytes(StandardCharsets.UTF_8));
                 engine.flush();
             }
-            String name = tableFiles(dir).get(0).getFileName().toString();
-            assertTrue(!name.matches("sstable-[0-9]+\\.db"),
-                    "the table name uses Marathi digits: " + name);
+            Path table = tableFiles(dir).get(0);
+            String name = table.getFileName().toString();
+            assertTrue(name.equals("sstable-0000000000000001.db"),
+                    "the table name must not depend on the computer's language: " + name);
+
+            // A table already named in Devanagari digits is renamed when the store opens.
+            Path other = dir.resolve("sstable-" + devanagariDigits("0000000000000001") + ".db");
+            Files.move(table, other);
             try (LSMEngine reopened = LSMEngine.open(dir)) {
                 assertArrayEquals("v".getBytes(StandardCharsets.UTF_8), reopened.get("k"),
-                        "a table named in Marathi digits is read back");
+                        "a table named in other digits is read back");
+            }
+            assertTrue(Files.exists(table) && !Files.exists(other),
+                    "a table named in other digits is renamed on open");
+
+            Locale.setDefault(Locale.forLanguageTag("tr-TR"));
+            try (LSMEngine engine = LSMEngine.open(dir)) {
+                java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+                java.io.PrintStream out = new java.io.PrintStream(bytes, true, StandardCharsets.UTF_8);
+                assertTrue(!com.sidhvik.flashkv.cli.FlashKV.execute(engine, "EXIT", out),
+                        "EXIT must end the session when the language is Turkish");
             }
         } finally {
             Locale.setDefault(before);
+            deleteRecursively(dir);
+        }
+    }
+
+    private static String devanagariDigits(String ascii) {
+        StringBuilder digits = new StringBuilder();
+        for (char c : ascii.toCharArray()) {
+            digits.append((char) (c - '0' + 0x0966));
+        }
+        return digits.toString();
+    }
+
+    private static void otherDigitsCopyOfAPlainTableIsLeftAlone() throws IOException {
+        Path dir = tempDir();
+        try {
+            try (LSMEngine engine = LSMEngine.open(dir)) {
+                engine.put("k", "v".getBytes(StandardCharsets.UTF_8));
+                engine.flush();
+            }
+            Path plain = tableFiles(dir).get(0);
+            Path other = dir.resolve("sstable-" + devanagariDigits("0000000000000001") + ".db");
+            Files.copy(plain, other);
+            try (LSMEngine reopened = LSMEngine.open(dir)) {
+                assertArrayEquals("v".getBytes(StandardCharsets.UTF_8), reopened.get("k"),
+                        "a store with both names still opens and reads its data");
+            }
+            assertTrue(Files.exists(plain) && Files.exists(other),
+                    "the copy under the other name is left alone when the plain name is taken");
+        } finally {
+            deleteRecursively(dir);
+        }
+    }
+
+    private static void signedTableNameIsOpenedWithoutRenaming() throws IOException {
+        Path dir = tempDir();
+        try {
+            try (LSMEngine engine = LSMEngine.open(dir)) {
+                engine.put("k", "v".getBytes(StandardCharsets.UTF_8));
+                engine.flush();
+            }
+            Path signed = dir.resolve("sstable-+1.db");
+            Files.move(tableFiles(dir).get(0), signed);
+            try (LSMEngine reopened = LSMEngine.open(dir)) {
+                assertArrayEquals("v".getBytes(StandardCharsets.UTF_8), reopened.get("k"),
+                        "a table named with a sign is read back");
+            }
+            assertTrue(Files.exists(signed),
+                    "a table named with a sign is opened under its own name, not renamed");
+        } finally {
             deleteRecursively(dir);
         }
     }

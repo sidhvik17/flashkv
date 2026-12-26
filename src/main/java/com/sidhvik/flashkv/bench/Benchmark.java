@@ -8,6 +8,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.Comparator;
+import java.util.Locale;
 import java.util.Random;
 import java.util.stream.Stream;
 
@@ -111,7 +112,7 @@ public final class Benchmark {
     }
 
     private static String key(int i) {
-        return String.format("user:%012d", i);
+        return String.format(Locale.ROOT, "user:%012d", i);
     }
 
     private static int[] shuffledRange(int n, Random random) {
