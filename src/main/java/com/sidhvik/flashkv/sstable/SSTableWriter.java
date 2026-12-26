@@ -1,6 +1,7 @@
 package com.sidhvik.flashkv.sstable;
 
 import com.sidhvik.flashkv.core.Entry;
+import com.sidhvik.flashkv.core.FileSync;
 import com.sidhvik.flashkv.filter.BloomFilter;
 
 import java.io.BufferedOutputStream;
@@ -8,13 +9,10 @@ import java.io.DataOutputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
-import java.nio.channels.ClosedByInterruptException;
-import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
-import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
@@ -63,7 +61,7 @@ public final class SSTableWriter {
             throw e;
         }
         try {
-            syncDirectory(file.toAbsolutePath().getParent());
+            FileSync.syncDirectory(file.toAbsolutePath().getParent());
         } catch (Throwable e) {
             // The table has its final name, but the caller will not record it, so a later open
             // would load it next to data that has moved on. Remove it: the WAL or the older
@@ -74,32 +72,6 @@ public final class SSTableWriter {
                 e.addSuppressed(deleteFailure);
             }
             throw e;
-        }
-    }
-
-    /** Makes the rename itself durable. Windows cannot open a folder for this, so it is skipped there. */
-    private static void syncDirectory(Path dir) throws IOException {
-        if (dir == null || System.getProperty("os.name", "").startsWith("Windows")) {
-            return;
-        }
-        // A FileChannel throws ClosedByInterruptException while the thread's interrupt flag is
-        // set (for example after shutdownNow()), and also when the interrupt arrives during force.
-        // Clear the flag and try again until the sync is done, then set the flag again.
-        boolean interrupted = false;
-        try {
-            while (true) {
-                interrupted |= Thread.interrupted();
-                try (FileChannel channel = FileChannel.open(dir, StandardOpenOption.READ)) {
-                    channel.force(true);
-                    return;
-                } catch (ClosedByInterruptException e) {
-                    interrupted = true;
-                }
-            }
-        } finally {
-            if (interrupted) {
-                Thread.currentThread().interrupt();
-            }
         }
     }
 

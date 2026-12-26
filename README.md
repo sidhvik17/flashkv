@@ -71,7 +71,9 @@ Every write the engine ever performs is sequential. That is why Cassandra can in
 
 Known limits:
 
-- The WAL is handed to the operating system on every write but not fsync'd. A killed process keeps its writes; a power cut can lose the latest ones.
+- By default each WAL write is flushed to the OS. A killed process keeps its writes, but a power cut can lose recent changes. Set `config.syncOnWrite = true` before opening the store to wait for `FileDescriptor.sync()` on each `put` and `delete`. In this mode FlashKV syncs the store directory once per WAL open, including creation, rotation and reopening an existing log that may have been created with sync disabled. Windows skips directory sync, as for SSTables.
+- For power-loss durability, use an existing, durable store directory. FlashKV does not sync ancestors of a newly created store directory.
+- In either mode, a failed WAL write or sync can leave the last mutation on disk and block further writes. Resolve the storage error and call `engine.flush()` to resume writing. This replaces the failed log even if the first write failed and the memtable is empty. Verify the data before retrying a failed operation.
 - Open crash-recovery bugs are listed under the [bug label](https://github.com/sidhvik17/flashkv/issues?q=is%3Aissue+is%3Aopen+label%3Abug). Do not store data here that you cannot lose.
 
 ## SSTable file format
@@ -102,8 +104,12 @@ javac -d out (Get-ChildItem src -Recurse -Filter *.java).FullName
 # run the test suite (skip list, bloom filter, LRU, WAL, SSTable, engine + crash recovery + locking, benchmark arguments, REPL)
 java -cp out com.sidhvik.flashkv.test.TestRunner
 
-# run the benchmark
+# reproduce the workload shown at the top
 java -cp out com.sidhvik.flashkv.bench.Benchmark 100000
+
+# compare the same workload with and without WAL sync
+java -cp out com.sidhvik.flashkv.bench.Benchmark 1000
+java -cp out com.sidhvik.flashkv.bench.Benchmark 1000 --sync
 
 # print command-line usage without opening a store
 java -cp out com.sidhvik.flashkv.cli.FlashKV --help
@@ -119,16 +125,28 @@ Sidhvik
 
 Maven users: `mvn package` runs the same `TestRunner` in its own JVM during the `test` phase (via `exec-maven-plugin`). If a test fails, the build fails and no jar is produced. When the tests pass, it produces a runnable jar. The plugin is a build-time dependency only; FlashKV has no runtime dependency.
 
+## WAL sync benchmark
+
+Run `Benchmark [numOps] [--sync]`. With no count, the default is 100,000 operations or 1,000 with `--sync` because each write waits for storage.
+
+Write results on a Linux VM (ext4, OpenJDK 21, 100-byte values). Each column shows the median of three runs of 1,000 writes per mode in fresh JVMs. These short runs include startup effects and depend on the storage device.
+
+| Mode | Writes/s | p50 | p99 |
+|---|---:|---:|---:|
+| Default | 7,753 | 64 µs | 818 µs |
+| `--sync` | 99 | 8.84 ms | 42.53 ms |
+
 ## Engine configuration
 
-`LSMEngine.open(dir)` uses the defaults below. To change them, pass an `LSMEngine.Config` to `LSMEngine.open(dir, config)`. A null config or any setting below its minimum value causes `open` to throw `IllegalArgumentException` before creating the store directory. All settings must be at least 1, except `walFlushBytes`, which also accepts 0.
+`LSMEngine.open(dir)` uses the defaults below. To change them, pass an `LSMEngine.Config` to `LSMEngine.open(dir, config)`. A null config or any setting below its minimum value causes `open` to throw `IllegalArgumentException` before creating the store directory. Numeric settings must be at least 1, except `walFlushBytes`, which also accepts 0.
 
-| Setting | Default | Unit | Larger values | Smaller values |
+| Setting | Default | Unit | Larger values or enabled | Smaller values or disabled |
 |---|---:|---|---|---|
 | `memtableFlushBytes` | 1,048,576 (1 MiB) | bytes | Buffer more data in memory and flush less often | Use less memory and flush more often |
 | `compactionThreshold` | 4 | SSTables | Merge less often, leaving more tables for reads to check | Merge more often. At 1, every flush compacts the store to at most one table |
 | `cacheCapacity` | 10,000 | entries | Keep more keys in memory and reduce cache misses | Use less memory and evict entries sooner |
 | `walFlushBytes` | 0 (uses 4 × `memtableFlushBytes`) | bytes | Allow a larger WAL before flushing | Trigger earlier flushes, limiting WAL growth and recovery work |
+| `syncOnWrite` | `false` | boolean | Sync the WAL to disk on each put and delete | Flush to the OS only |
 
 A value of 0 for `walFlushBytes` uses four times the configured `memtableFlushBytes` as the WAL flush threshold. After each write, a flush occurs when either threshold is reached.
 
@@ -136,7 +154,7 @@ For large byte counts, use a `long` literal. For example, `4L << 30` gives 4 GiB
 
 ## Design decisions & trade-offs
 
-- **Durability vs. throughput** — the WAL is flushed to the OS on every write, without fsync or batching. Surviving a power cut needs an fsync per write, and group commit to pay for it.
+- **Durability vs. throughput** — enabling `syncOnWrite` adds a disk sync to every write. Group commit could share that cost across several writes.
 - **Size-tiered, full compaction** — merging *all* tables at once is when dropping tombstones is provably safe (no older layer can resurrect a deleted key). Leveled compaction (RocksDB-style) trades this simplicity for lower space amplification.
 - **Coarse-grained locking** — one lock on the engine. Correct and simple; the production path is sharded memtables + immutable-memtable handoff + background compaction threads.
 - **Sparse index granularity (16)** — classic space/time knob: 16× less index memory for ≤16 extra entry reads per lookup.

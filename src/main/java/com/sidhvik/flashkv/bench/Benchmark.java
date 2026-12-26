@@ -12,7 +12,10 @@ import java.util.Random;
 import java.util.stream.Stream;
 
 /**
- * Throughput and latency benchmark. Usage: java ... Benchmark [numOps]
+ * Throughput and latency benchmark. Usage: java ... Benchmark [numOps] [--sync]
+ *
+ * With --sync every write is forced to disk before it is acknowledged, so
+ * the default is 1,000 operations instead of 100,000.
  *
  * Phases:
  *   1. writes      — N puts with ~100-byte values (exercises WAL, memtable,
@@ -24,26 +27,35 @@ public final class Benchmark {
 
     private static final int VALUE_SIZE = 100;
     private static final long SEED = 42;
+    private static final int DEFAULT_OPS = 100_000;
+    /** Smaller because each write waits for the disk. */
+    private static final int DEFAULT_SYNC_OPS = 1_000;
 
     public static void main(String[] args) throws Exception {
         int numOps;
+        boolean sync = args.length > 0 && args[args.length - 1].equals("--sync");
         try {
-            if (args.length > 1) {
+            int numberArgs = sync ? args.length - 1 : args.length;
+            if (numberArgs > 1) {
                 throw new IllegalArgumentException();
             }
-            numOps = args.length == 0 ? 100_000 : Integer.parseInt(args[0]);
+            int defaultOps = sync ? DEFAULT_SYNC_OPS : DEFAULT_OPS;
+            numOps = numberArgs == 0 ? defaultOps : Integer.parseInt(args[0]);
             if (numOps <= 0) {
                 throw new IllegalArgumentException();
             }
         } catch (IllegalArgumentException e) {
-            System.err.println("Usage: java ... Benchmark [positive-number]");
+            System.err.println("Usage: java ... Benchmark [positive-number] [--sync]");
             System.exit(1);
             return;
         }
 
         Path dir = Files.createTempDirectory("flashkv-bench");
 
-        try (LSMEngine engine = LSMEngine.open(dir)) {
+        LSMEngine.Config config = new LSMEngine.Config();
+        config.syncOnWrite = sync;
+
+        try (LSMEngine engine = LSMEngine.open(dir, config)) {
             Random random = new Random(SEED);
             byte[] value = new byte[VALUE_SIZE];
             random.nextBytes(value);
@@ -84,7 +96,7 @@ public final class Benchmark {
             long missElapsed = System.nanoTime() - missStart;
 
             System.out.println("FlashKV benchmark — " + numOps + " ops, "
-                    + VALUE_SIZE + "-byte values");
+                    + VALUE_SIZE + "-byte values, sync on write: " + (config.syncOnWrite ? "on" : "off"));
             System.out.println(engine.stats());
             System.out.println();
             report("writes      ", numOps, writeElapsed, writeLatencies);

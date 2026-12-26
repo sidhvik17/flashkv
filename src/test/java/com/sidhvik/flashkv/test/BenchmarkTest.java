@@ -6,11 +6,8 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
-import java.util.stream.Collectors;
-import java.util.stream.Stream;
 
 import static com.sidhvik.flashkv.test.Asserts.*;
 
@@ -22,26 +19,26 @@ public final class BenchmarkTest {
     public static void run() throws Exception {
         invalidArgumentsPrintUsageAndDoNotCreateTempDirectories();
         oneOperationRunsMissPhaseAndCleansUp();
+        syncFlagEnablesSyncedWrites();
     }
 
     private static void invalidArgumentsPrintUsageAndDoNotCreateTempDirectories()
             throws IOException, InterruptedException {
-        Set<String> tempDirs = benchmarkTempDirectories();
-        for (String[] args : new String[][]{{"0"}, {"-3"}, {"abc"}, {"1", "2"}}) {
+        for (String[] args : new String[][]{
+                {"0"}, {"-3"}, {"abc"}, {"1", "2"},
+                {"0", "--sync"}, {"abc", "--sync"}, {"1", "2", "--sync"},
+                {"--sync", "--sync"}, {"--fsync"}}) {
             ProcessResult result = runBenchmark(args);
             assertEquals(1, result.exitCode(), "invalid arguments exit with code 1");
             assertTrue(result.output().contains("Usage:"),
                     "invalid arguments print usage: " + result.output());
             assertTrue(!result.output().contains("Exception"),
                     "invalid arguments do not print a stack trace: " + result.output());
-            assertEquals(tempDirs, benchmarkTempDirectories(),
-                    "invalid arguments do not leave temporary directories");
         }
     }
 
     private static void oneOperationRunsMissPhaseAndCleansUp()
             throws IOException, InterruptedException {
-        Set<String> tempDirs = benchmarkTempDirectories();
         ProcessResult result = runBenchmark("1");
 
         assertEquals(0, result.exitCode(), "one-operation benchmark succeeds: " + result.output());
@@ -49,27 +46,36 @@ public final class BenchmarkTest {
         assertTrue(missRate.find(), "benchmark reports the absent-key phase");
         assertTrue(Long.parseLong(missRate.group(1).replace(",", "")) > 0,
                 "absent-key phase performs at least one operation: " + result.output());
-        assertEquals(tempDirs, benchmarkTempDirectories(),
-                "successful benchmark removes its temporary directory");
+        assertTrue(result.output().contains("sync on write: off"),
+                "sync is off by default: " + result.output());
+    }
+
+    private static void syncFlagEnablesSyncedWrites()
+            throws IOException, InterruptedException {
+        ProcessResult explicitCount = runBenchmark("5", "--sync");
+        assertEquals(0, explicitCount.exitCode(),
+                "sync benchmark succeeds: " + explicitCount.output());
+        assertTrue(explicitCount.output().contains(" 5 ops, "),
+                "sync benchmark keeps the given count: " + explicitCount.output());
+        assertTrue(explicitCount.output().contains("sync on write: on"),
+                "sync benchmark reports its mode: " + explicitCount.output());
     }
 
     private static ProcessResult runBenchmark(String... args)
             throws IOException, InterruptedException {
         String javaExecutable = Path.of(System.getProperty("java.home"), "bin", "java").toString();
-        ProcessBuilder builder = new ProcessBuilder(javaExecutable, "-Duser.language=en", "-cp",
-                System.getProperty("java.class.path"), Benchmark.class.getName());
-        builder.command().addAll(java.util.List.of(args));
-        Process process = builder.redirectErrorStream(true).start();
-        String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
-        return new ProcessResult(process.waitFor(), output);
-    }
-
-    private static Set<String> benchmarkTempDirectories() throws IOException {
-        Path tempDir = Path.of(System.getProperty("java.io.tmpdir"));
-        try (Stream<Path> paths = Files.list(tempDir)) {
-            return paths.map(path -> path.getFileName().toString())
-                    .filter(name -> name.startsWith("flashkv-bench"))
-                    .collect(Collectors.toSet());
+        // Concurrent benchmark runs must not affect the cleanup check.
+        Path tempDir = Files.createTempDirectory("benchmark-test");
+        try {
+            ProcessBuilder builder = new ProcessBuilder(javaExecutable, "-Duser.language=en",
+                    "-Djava.io.tmpdir=" + tempDir, "-cp", System.getProperty("java.class.path"),
+                    Benchmark.class.getName());
+            builder.command().addAll(java.util.List.of(args));
+            Process process = builder.redirectErrorStream(true).start();
+            String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+            return new ProcessResult(process.waitFor(), output);
+        } finally {
+            Files.delete(tempDir); // Fails if the benchmark left any files behind.
         }
     }
 

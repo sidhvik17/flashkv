@@ -54,6 +54,9 @@ public final class LSMEngine implements KVStore {
          */
         public long walFlushBytes = 0;
 
+        /** Wait for the WAL to sync to disk on every put and delete. */
+        public boolean syncOnWrite = false;
+
         /** Number of SSTables that triggers a full merge (minimum 1, which compacts on every flush). */
         public int compactionThreshold = 4;
 
@@ -396,7 +399,7 @@ public final class LSMEngine implements KVStore {
     private void recoverFromWal() throws IOException {
         Path walPath = dir.resolve(WAL_FILE);
         WriteAheadLog.recover(walPath, (key, value) -> memtable.put(key, value));
-        wal = new WriteAheadLog(walPath);
+        wal = new WriteAheadLog(walPath, config.syncOnWrite);
     }
 
     private boolean walFlushThresholdReached() {
@@ -414,6 +417,10 @@ public final class LSMEngine implements KVStore {
 
     private void flushMemtable() throws IOException {
         if (memtable.isEmpty()) {
+            // All accepted writes are already in SSTables. Discard only a failed WAL.
+            if (wal.needsRotation()) {
+                wal.rotate();
+            }
             return;
         }
         long sequence = nextSequence++;

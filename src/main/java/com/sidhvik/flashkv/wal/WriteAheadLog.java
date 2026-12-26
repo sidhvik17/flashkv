@@ -1,5 +1,7 @@
 package com.sidhvik.flashkv.wal;
 
+import com.sidhvik.flashkv.core.FileSync;
+
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
 import java.io.ByteArrayOutputStream;
@@ -35,16 +37,28 @@ public final class WriteAheadLog implements Closeable {
     private static final int MAX_SANE_RECORD_BYTES = 64 * 1024 * 1024;
 
     private final Path path;
+    private final boolean syncOnWrite;
+    private FileOutputStream fileOut;
     private DataOutputStream out;
     private long sizeBytes;
+    private boolean appendFailed;
 
     public WriteAheadLog(Path path) throws IOException {
+        this(path, false);
+    }
+
+    public WriteAheadLog(Path path, boolean syncOnWrite) throws IOException {
         this.path = path;
+        this.syncOnWrite = syncOnWrite;
         openForAppend();
     }
 
     /** Append one mutation. A null value records a tombstone. */
     public void append(String key, byte[] value) throws IOException {
+        if (appendFailed) {
+            throw new IOException("WAL unavailable after a previous write or rotation failure. "
+                    + "Call engine.flush() after resolving the storage error.");
+        }
         byte[] keyBytes = key.getBytes(StandardCharsets.UTF_8);
         long payloadSize = 2L * Integer.BYTES + keyBytes.length + (value == null ? 0 : value.length);
         if (payloadSize > MAX_SANE_RECORD_BYTES) {
@@ -67,11 +81,17 @@ public final class WriteAheadLog implements Closeable {
         CRC32 crc = new CRC32();
         crc.update(bytes);
 
+        // Never acknowledge a later record behind a possibly incomplete write.
+        appendFailed = true;
         out.writeInt(bytes.length);
         out.writeInt((int) crc.getValue());
         out.write(bytes);
         out.flush();
         sizeBytes += 2L * Integer.BYTES + bytes.length;
+        if (syncOnWrite) {
+            fileOut.getFD().sync();
+        }
+        appendFailed = false;
     }
 
     /**
@@ -147,9 +167,15 @@ public final class WriteAheadLog implements Closeable {
      * covers has been durably flushed to an SSTable.
      */
     public void rotate() throws IOException {
+        appendFailed = true;
         out.close();
         Files.deleteIfExists(path);
         openForAppend();
+    }
+
+    /** True when a failed write or rotation blocks further appends. */
+    public boolean needsRotation() {
+        return appendFailed;
     }
 
     public long sizeBytes() {
@@ -162,10 +188,22 @@ public final class WriteAheadLog implements Closeable {
     }
 
     private void openForAppend() throws IOException {
-        long existingSize = Files.exists(path) ? Files.size(path) : 0L;
-
-        out = new DataOutputStream(
-                new BufferedOutputStream(new FileOutputStream(path.toFile(), true)));
-        sizeBytes = existingSize;
+        sizeBytes = Files.exists(path) ? Files.size(path) : 0L;
+        fileOut = new FileOutputStream(path.toFile(), true);
+        if (syncOnWrite) {
+            // An existing WAL may have been created with sync disabled.
+            try {
+                FileSync.syncDirectory(path.toAbsolutePath().getParent());
+            } catch (IOException e) {
+                try {
+                    fileOut.close();
+                } catch (IOException closeFailure) {
+                    e.addSuppressed(closeFailure);
+                }
+                throw e;
+            }
+        }
+        out = new DataOutputStream(new BufferedOutputStream(fileOut));
+        appendFailed = false;
     }
 }
