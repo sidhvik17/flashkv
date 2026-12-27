@@ -1,5 +1,6 @@
 package com.sidhvik.flashkv.test;
 
+import com.sidhvik.flashkv.core.Entry;
 import com.sidhvik.flashkv.wal.WriteAheadLog;
 
 import java.io.FileOutputStream;
@@ -20,6 +21,7 @@ public final class WALTest {
         appendAndReplay();
         payloadSizeLimit();
         tornTailIsIgnored();
+        damagedMiddleRecordStopsReplay();
         failedRecoveryLeavesLogAlone();
         rotateStartsFresh();
         sizeIncludesExistingLog();
@@ -99,6 +101,48 @@ public final class WALTest {
         assertArrayEquals(before, Files.readAllBytes(path), "plain replay leaves the torn tail alone");
         assertEquals(10, count, "torn tail record must be skipped, intact records kept");
         Files.delete(path);
+    }
+
+    private static void damagedMiddleRecordStopsReplay() throws IOException {
+        Path path = Files.createTempFile("flashkv-wal", ".log");
+        byte[] firstValue = "one".getBytes(StandardCharsets.UTF_8);
+        byte[] middleValue = "two".getBytes(StandardCharsets.UTF_8);
+        byte[] lastValue = "three".getBytes(StandardCharsets.UTF_8);
+        Entry first = new Entry("first", firstValue);
+        Entry middle = new Entry("middle", middleValue);
+        Entry last = new Entry("last", lastValue);
+
+        try {
+            long middleStart;
+            long middleEnd;
+            try (WriteAheadLog wal = new WriteAheadLog(path)) {
+                wal.append(first.key(), firstValue);
+                middleStart = wal.sizeBytes();
+                wal.append(middle.key(), middleValue);
+                middleEnd = wal.sizeBytes();
+                wal.append(last.key(), lastValue);
+            }
+
+            byte[] intact = Files.readAllBytes(path);
+            List<Entry> baseline = new ArrayList<>();
+            int baselineCount = WriteAheadLog.replay(path, (key, value) -> baseline.add(new Entry(key, value)));
+            assertEquals(3, baselineCount, "undamaged log replays all three records");
+            assertEquals(List.of(first, middle, last), baseline, "undamaged log preserves order and values");
+
+            for (int i = (int) middleStart; i < (int) middleEnd; i++) {
+                byte[] damaged = intact.clone();
+                damaged[i] ^= 1;
+                Files.write(path, damaged);
+
+                List<Entry> replayed = new ArrayList<>();
+                int count = WriteAheadLog.replay(path, (key, value) -> replayed.add(new Entry(key, value)));
+                assertEquals(1, count, "replay must stop before damaged middle record at byte " + i);
+                assertEquals(List.of(first), replayed,
+                        "replay must return only records before damaged middle record at byte " + i);
+            }
+        } finally {
+            Files.deleteIfExists(path);
+        }
     }
 
     private static void failedRecoveryLeavesLogAlone() throws IOException {
