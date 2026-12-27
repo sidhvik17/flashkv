@@ -127,7 +127,7 @@ Maven users: `mvn package` runs the same `TestRunner` in its own JVM during the 
 |---|---:|---|---|---|
 | `memtableFlushBytes` | 1,048,576 (1 MiB) | bytes | Buffer more data in memory and flush less often | Use less memory and flush more often |
 | `compactionThreshold` | 4 | SSTables | Merge less often, leaving more tables for reads to check | Merge more often. At 1, every flush compacts the store to at most one table |
-| `cacheCapacity` | 10,000 | entries | Keep more keys in memory and reduce cache misses | Use less memory and evict entries sooner |
+| `cacheMaxBytes` | 4,194,304 (4 MiB) | bytes | Keep more data in memory and reduce cache misses | Use less memory and evict entries sooner |
 | `walFlushBytes` | 0 (uses 4 × `memtableFlushBytes`) | bytes | Allow a larger WAL before flushing | Trigger earlier flushes, limiting WAL growth and recovery work |
 
 A value of 0 for `walFlushBytes` uses four times the configured `memtableFlushBytes` as the WAL flush threshold. After each write, a flush occurs when either threshold is reached.
