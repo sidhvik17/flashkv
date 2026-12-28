@@ -15,6 +15,7 @@ public final class TestRunner {
         tests.put("EntryTest", EntryTest::run);
         tests.put("SkipListTest", SkipListTest::run);
         tests.put("BloomFilterTest", BloomFilterTest::run);
+        tests.put("MurmurHash3Test", MurmurHash3Test::run);
         tests.put("LRUCacheTest", LRUCacheTest::run);
         tests.put("WALTest", WALTest::run);
         tests.put("SSTableTest", SSTableTest::run);
