@@ -21,6 +21,7 @@ import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Locale;
 
 /**
  * The LSM-tree storage engine that wires every layer together.
@@ -360,8 +361,9 @@ public final class LSMEngine implements KVStore {
         for (Path file : files) {
             String name = file.getFileName().toString();
             String digits = name.substring(SSTABLE_PREFIX.length(), name.length() - SSTABLE_SUFFIX.length());
-            // The engine writes a number here, in the digits of the computer's language,
-            // so a name such as sstable-copy.db cannot be one of its tables. Leave it
+            // The engine writes a number here (older versions used the digits of the
+            // computer's language, which Long.parseLong still reads), so a name such
+            // as sstable-copy.db cannot be one of its tables. Leave it
             // alone rather than refuse to open.
             long sequence;
             try {
@@ -483,7 +485,7 @@ public final class LSMEngine implements KVStore {
     }
 
     private Path sstablePath(long sequence) {
-        return dir.resolve(String.format("%s%016d%s", SSTABLE_PREFIX, sequence, SSTABLE_SUFFIX));
+        return dir.resolve(String.format(Locale.ROOT, "%s%016d%s", SSTABLE_PREFIX, sequence, SSTABLE_SUFFIX));
     }
 
     private static byte[] copyValue(byte[] value) {

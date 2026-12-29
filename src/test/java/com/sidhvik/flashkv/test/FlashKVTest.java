@@ -12,6 +12,7 @@ import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.util.Comparator;
+import java.util.Locale;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -32,6 +33,7 @@ public final class FlashKVTest {
         testHelpListsCommands();
         testUnknownCommandSuggestsHelp();
         testExitAndQuit();
+        testExitAndQuitInTurkish();
         testValidFlow();
         testQuotedKeys();
         testPutPreservesValue();
@@ -284,6 +286,26 @@ public final class FlashKVTest {
             Asserts.assertTrue(!FlashKV.execute(engine, "quit", out), "quit should return false");
             Asserts.assertTrue(buffer.toString(StandardCharsets.UTF_8).contains("bye"), "missing bye on quit");
         });
+    }
+
+    private static void testExitAndQuitInTurkish() throws Exception {
+        Locale before = Locale.getDefault();
+        try {
+            // In Turkish the small form of I is a dotless i, so a
+            // locale-sensitive toLowerCase() would miss EXIT and QUIT.
+            Locale.setDefault(Locale.forLanguageTag("tr-TR"));
+            withEngine((engine, out, buffer) -> {
+                Asserts.assertTrue(!FlashKV.execute(engine, "EXIT", out),
+                        "EXIT should return false in Turkish");
+                Asserts.assertTrue(buffer.toString(StandardCharsets.UTF_8).contains("bye"),
+                        "missing bye on EXIT in Turkish");
+                buffer.reset();
+                Asserts.assertTrue(!FlashKV.execute(engine, "QUIT", out),
+                        "QUIT should return false in Turkish");
+            });
+        } finally {
+            Locale.setDefault(before);
+        }
     }
 
     private static void testQuotedKeys() throws Exception {

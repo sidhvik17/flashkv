@@ -70,7 +70,7 @@ public final class EngineTest {
 
     private static void failedCloseReleasesLockAndRecoversData() throws IOException {
         Path dir = tempDir();
-        Path blocker = dir.resolve(String.format("sstable-%016d.db", 1));
+        Path blocker = dir.resolve(String.format(Locale.ROOT, "sstable-%016d.db", 1));
         byte[] value = "v".getBytes(StandardCharsets.UTF_8);
 
         try (LSMEngine engine = LSMEngine.open(dir)) {
@@ -675,14 +675,22 @@ public final class EngineTest {
         Locale before = Locale.getDefault();
         Path dir = tempDir();
         try {
-            Locale.setDefault(Locale.forLanguageTag("mr-IN"));
+            Locale marathi = Locale.forLanguageTag("mr-IN");
+            Locale.setDefault(marathi);
             try (LSMEngine engine = LSMEngine.open(dir)) {
                 engine.put("k", "v".getBytes(StandardCharsets.UTF_8));
                 engine.flush();
             }
-            String name = tableFiles(dir).get(0).getFileName().toString();
-            assertTrue(!name.matches("sstable-[0-9]+\\.db"),
-                    "the table name uses Marathi digits: " + name);
+            Path table = tableFiles(dir).get(0);
+            String name = table.getFileName().toString();
+            assertTrue(name.matches("sstable-[0-9]+\\.db"),
+                    "a new table name uses ASCII digits in every language: " + name);
+            // A store written by an older version can have the sequence in the
+            // computer's digits. Rename the table to that form and reopen.
+            Path renamed = dir.resolve(String.format(marathi, "sstable-%016d.db", 1));
+            assertTrue(!renamed.getFileName().toString().matches("sstable-[0-9]+\\.db"),
+                    "the renamed table uses Marathi digits: " + renamed.getFileName());
+            Files.move(table, renamed);
             try (LSMEngine reopened = LSMEngine.open(dir)) {
                 assertArrayEquals("v".getBytes(StandardCharsets.UTF_8), reopened.get("k"),
                         "a table named in Marathi digits is read back");
