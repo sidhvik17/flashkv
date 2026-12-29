@@ -12,6 +12,7 @@ import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.util.Comparator;
+import java.util.List;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -26,6 +27,7 @@ public final class FlashKVTest {
         testOpenFailureForLockedStore();
         testInvalidPathIsReported();
         testRunExecutesRepl();
+        testReadmeSession();
         testInvalidArgsPrintUsage();
         testInvalidPutDoesNotMutateDb();
         testInvalidDelDoesNotDeleteExisting();
@@ -147,6 +149,46 @@ public final class FlashKVTest {
         } finally {
             deleteRecursively(tempDir);
         }
+    }
+
+    private static void testReadmeSession() throws Exception {
+        Path readme = Path.of("README.md");
+        Asserts.assertTrue(Files.isRegularFile(readme),
+                "README.md is missing. Run the tests in the project folder.");
+
+        List<String> buildSection = Files.readAllLines(readme).stream()
+                .dropWhile(line -> !line.equals("## Build & run"))
+                .skip(1)
+                .takeWhile(line -> !line.startsWith("## "))
+                .toList();
+        int fence = buildSection.indexOf("```text");
+        Asserts.assertTrue(fence >= 0, "Missing text example in README.md under Build & run");
+        List<String> example = buildSection.subList(fence + 1, buildSection.size());
+        int end = example.indexOf("```");
+        Asserts.assertTrue(end >= 0, "Missing closing fence for the README.md example");
+        Asserts.assertTrue(end > 0, "The README.md example is empty");
+
+        withEngine((engine, out, buffer) -> {
+            int line = 0;
+            while (line < end) {
+                String command = example.get(line++);
+                buffer.reset();
+                boolean keepRunning = FlashKV.execute(engine, command, out);
+
+                // Each printed line consumes one line before the next command.
+                for (String actual : buffer.toString(StandardCharsets.UTF_8).lines().toList()) {
+                    Asserts.assertTrue(line < end, "README.md is missing output for " + command);
+                    Asserts.assertEquals(example.get(line), actual, "README.md output for " + command);
+                    line++;
+                }
+                if (!keepRunning) {
+                    Asserts.assertEquals("exit", command, "The README.md example must finish with exit");
+                    Asserts.assertEquals(end, line, "Unexpected lines after bye in README.md");
+                    return;
+                }
+            }
+            throw new AssertionError("The README.md example must end with exit and bye");
+        });
     }
 
     private static CliResult runCli(String... args) throws Exception {

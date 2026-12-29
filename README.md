@@ -110,11 +110,22 @@ java -cp out com.sidhvik.flashkv.cli.FlashKV --help
 
 # interactive REPL
 java -cp out com.sidhvik.flashkv.cli.FlashKV mydata
-> put user:1 Sidhvik
-> get user:1
+```
+
+In a new data directory, the CLI shows each answer below the command you type.
+
+```text
+put user:1 Sidhvik
+ok
+get user:1
 Sidhvik
-> scan a z
-> stats
+scan a z
+user:1 = Sidhvik
+(1 entries)
+stats
+memtable: 1 entries / 77 bytes | sstables: 0 (0 entries) / 0 bytes | wal: 29 bytes | cache: 1 entries
+exit
+bye
 ```
 
 Maven users: `mvn package` runs the same `TestRunner` in its own JVM during the `test` phase (via `exec-maven-plugin`). If a test fails, the build fails and no jar is produced. When the tests pass, it produces a runnable jar. The plugin is a build-time dependency only; FlashKV has no runtime dependency.
