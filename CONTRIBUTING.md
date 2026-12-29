@@ -43,6 +43,15 @@ These are closed without a merge: typo or whitespace changes on their own, work 
 
 ## Add a test
 
+To run one or more suites after compiling, name them exactly:
+
+```bash
+java -cp out com.sidhvik.flashkv.test.TestRunner EntryTest WALTest
+```
+
+With no names, the runner runs every suite. An unknown name prints the available
+names and exits with status 1 before any suite runs.
+
 Each class in `src/test/java/com/sidhvik/flashkv/test` has a `run()` method that calls its cases. Add your case to the class that fits and call it from `run()`. A new class also needs a line in `TestRunner`.
 
 ## Social Winter of Code
