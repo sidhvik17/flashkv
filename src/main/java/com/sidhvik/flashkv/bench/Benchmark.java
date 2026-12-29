@@ -74,10 +74,15 @@ public final class Benchmark {
             long readElapsed = System.nanoTime() - readStart;
 
             // Phase 3: reads of absent keys (bloom filter shows off here).
+            engine.flush();
             int missOps = Math.max(1, numOps / 10);
+            String[] missingKeys = new String[missOps];
+            for (int i = 0; i < missOps; i++) {
+                missingKeys[i] = missingKey(i);
+            }
             long missStart = System.nanoTime();
             for (int i = 0; i < missOps; i++) {
-                if (engine.get("absent:" + i) != null) {
+                if (engine.get(missingKeys[i]) != null) {
                     throw new IllegalStateException("phantom key!");
                 }
             }
@@ -112,6 +117,10 @@ public final class Benchmark {
 
     private static String key(int i) {
         return String.format("user:%012d", i);
+    }
+
+    public static String missingKey(int i) {
+        return key(i) + "x";
     }
 
     private static int[] shuffledRange(int n, Random random) {

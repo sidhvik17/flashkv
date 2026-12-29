@@ -21,6 +21,7 @@ public final class BenchmarkTest {
 
     public static void run() throws Exception {
         invalidArgumentsPrintUsageAndDoNotCreateTempDirectories();
+        missingKeysLieBetweenStoredKeysAndReadsUseSSTables();
         oneOperationRunsMissPhaseAndCleansUp();
     }
 
@@ -37,6 +38,19 @@ public final class BenchmarkTest {
             assertEquals(tempDirs, benchmarkTempDirectories(),
                     "invalid arguments do not leave temporary directories");
         }
+    }
+
+    private static void missingKeysLieBetweenStoredKeysAndReadsUseSSTables()
+            throws IOException, InterruptedException {
+        String missingKey = Benchmark.missingKey(5);
+        assertTrue("user:000000000005".compareTo(missingKey) < 0
+                        && missingKey.compareTo("user:000000000006") < 0,
+                "missing key lies between stored keys: " + missingKey);
+
+        ProcessResult result = runBenchmark("20");
+        assertEquals(0, result.exitCode(), "benchmark succeeds: " + result.output());
+        assertTrue(result.output().contains("sstables: 1 (20 entries)"),
+                "benchmark flushes to an SSTable before misses: " + result.output());
     }
 
     private static void oneOperationRunsMissPhaseAndCleansUp()
