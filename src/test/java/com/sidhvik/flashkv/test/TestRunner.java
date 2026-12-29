@@ -18,6 +18,7 @@ public final class TestRunner {
         tests.put("LRUCacheTest", LRUCacheTest::run);
         tests.put("WALTest", WALTest::run);
         tests.put("SSTableTest", SSTableTest::run);
+        tests.put("ScanTest", ScanTest::run);
         tests.put("EngineTest", EngineTest::run);
         tests.put("BenchmarkTest", BenchmarkTest::run);
         tests.put("FlashKVTest", FlashKVTest::run);
