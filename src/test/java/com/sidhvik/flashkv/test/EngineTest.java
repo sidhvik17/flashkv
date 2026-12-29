@@ -431,22 +431,22 @@ public final class EngineTest {
         Path dir = tempDir();
         try {
             LSMEngine.Config config = new LSMEngine.Config();
-            config.cacheMaxBytes = 200;
+            config.cacheMaxBytes = 800;
 
             try (LSMEngine engine = LSMEngine.open(dir, config)) {
                 byte[] small = new byte[40];
                 for (int i = 0; i < 4; i++) {
-                    engine.put("k" + i, small); // 4 * (2 + 40) = 168 bytes
+                    engine.put("k" + i, small); // 4 * (2 + 40 + 150) = 768 bytes
                 }
                 assertEquals(4L, extractCacheEntries(engine.stats()), "all four small entries fit");
-                assertEquals(168L, extractCacheBytes(engine.stats()), "cache bytes match small entries");
+                assertEquals(768L, extractCacheBytes(engine.stats()), "cache bytes match small entries");
 
-                byte[] big = new byte[190]; // 3 + 190 = 193 bytes -> evicts all four small entries
+                byte[] big = new byte[640]; // 3 + 640 + 150 = 793 bytes -> evicts all four small entries
                 engine.put("big", big);
                 assertEquals(1L, extractCacheEntries(engine.stats()), "big entry evicts small entries");
-                assertEquals(193L, extractCacheBytes(engine.stats()), "cache bytes match big entry");
+                assertEquals(793L, extractCacheBytes(engine.stats()), "cache bytes match big entry");
 
-                byte[] oversized = new byte[201];
+                byte[] oversized = new byte[648]; // 3 + 648 + 150 = 801 bytes -> exceeds limit
                 engine.put("big", oversized); // exceeds limit -> removes stale cached "big"
                 assertEquals(0L, extractCacheEntries(engine.stats()), "oversized overwrite not cached");
                 assertEquals(0L, extractCacheBytes(engine.stats()), "cache bytes drop to zero");
@@ -462,18 +462,18 @@ public final class EngineTest {
         Path dir = tempDir();
         try {
             LSMEngine.Config config = new LSMEngine.Config();
-            config.cacheMaxBytes = 100;
+            config.cacheMaxBytes = 400;
             String emojiKey = "\uD83D\uDE00"; // 4 UTF-8 bytes, 2 UTF-16 chars
 
             try (LSMEngine engine = LSMEngine.open(dir, config)) {
-                engine.put(emojiKey, new byte[10]); // 4 + 10 = 14 bytes
-                engine.put("b", new byte[30]);      // 1 + 30 = 31 bytes (total 45)
-                assertEquals(45L, extractCacheBytes(engine.stats()), "UTF-8 key bytes included");
+                engine.put(emojiKey, new byte[10]); // 4 + 10 + 150 = 164 bytes
+                engine.put("b", new byte[30]);      // 1 + 30 + 150 = 181 bytes (total 345)
+                assertEquals(345L, extractCacheBytes(engine.stats()), "UTF-8 key bytes and overhead included");
 
                 byte[] larger = new byte[80];
-                engine.put(emojiKey, larger); // 4 + 80 = 84 bytes -> evicts "b"
+                engine.put(emojiKey, larger); // 4 + 80 + 150 = 234 bytes -> evicts "b"
                 assertEquals(1L, extractCacheEntries(engine.stats()), "b evicted when emojiKey grows");
-                assertEquals(84L, extractCacheBytes(engine.stats()), "cache bytes track grown entry");
+                assertEquals(234L, extractCacheBytes(engine.stats()), "cache bytes track grown entry");
                 assertArrayEquals(larger, engine.get(emojiKey), "grown value read back");
             }
         } finally {

@@ -57,9 +57,16 @@ public final class LSMEngine implements KVStore {
         /** Number of SSTables that triggers a full merge (minimum 1, which compacts on every flush). */
         public int compactionThreshold = 4;
 
-        /** Maximum size of the read cache in bytes (minimum 1). */
+        /**
+         * Maximum size of the read cache in bytes (minimum 1).
+         * Counts each entry's UTF-8 key bytes, value bytes, and a fixed per-entry
+         * overhead of 150 bytes for the cache node, map entry, and object headers.
+         */
         public long cacheMaxBytes = 4L << 20; // 4 MiB
     }
+
+    /** Approximate per-entry overhead for the cache node, map entry, and object headers. */
+    private static final int CACHE_ENTRY_OVERHEAD_BYTES = 150;
 
     private static final String SSTABLE_PREFIX = "sstable-";
     private static final String SSTABLE_SUFFIX = ".db";
@@ -487,7 +494,7 @@ public final class LSMEngine implements KVStore {
     }
 
     private static long entryBytes(String key, byte[] value) {
-        return utf8Length(key) + (value == null ? 0L : value.length);
+        return utf8Length(key) + (value == null ? 0L : value.length) + CACHE_ENTRY_OVERHEAD_BYTES;
     }
 
     private static long utf8Length(String s) {

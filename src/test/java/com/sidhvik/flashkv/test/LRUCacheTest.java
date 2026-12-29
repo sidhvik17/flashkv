@@ -139,6 +139,14 @@ public final class LRUCacheTest {
         cache.remove("a");
         assertEquals(0L, cache.weight(), "removing entry frees its bytes");
         assertEquals(0, cache.size(), "cache empty");
+
+        cache.put("b", new byte[4]);
+        cache.put("c", new byte[6]);
+        cache.remove("b");
+        cache.put("d", new byte[4]);
+        cache.put("e", new byte[4]); // too much: "c" has to go
+        assertNull(cache.get("c"), "c evicted");
+        assertEquals(8L, cache.weight(), "only d and e are left");
     }
 
     private static void zeroWeightEntriesAllowed() {
