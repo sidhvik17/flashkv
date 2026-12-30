@@ -1,15 +1,16 @@
 package com.sidhvik.flashkv.bench;
 
-import com.sidhvik.flashkv.engine.LSMEngine;
-
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.Comparator;
+import java.util.List;
 import java.util.Random;
 import java.util.stream.Stream;
+
+import com.sidhvik.flashkv.core.Entry;
+import com.sidhvik.flashkv.engine.LSMEngine;
 
 /**
  * Throughput and latency benchmark. Usage: java ... Benchmark [numOps]
@@ -19,6 +20,7 @@ import java.util.stream.Stream;
  *                    flushes and compactions)
  *   2. random hits — N gets of existing keys (cache + bloom + sparse index)
  *   3. misses      — N/10 gets of absent keys, at least 1 (bloom filter fast path)
+ *   4. range scans  — N/100 scans of up to 100 consecutive keys
  */
 public final class Benchmark {
 
@@ -83,6 +85,38 @@ public final class Benchmark {
             }
             long missElapsed = System.nanoTime() - missStart;
 
+            // Phase 4: range scans.
+            int scanOps = Math.max(1, numOps / 100);
+            String[] scanFrom = new String[scanOps];
+            String[] scanTo = new String[scanOps];
+            int[] expectedCounts = new int[scanOps];
+
+            // Precompute scan ranges before timing.
+            for (int i = 0; i < scanOps; i++) {
+                int start = random.nextInt(numOps);
+                int end = Math.min(start + 99, numOps - 1);
+
+                scanFrom[i] = key(start);
+                scanTo[i] = key(end);
+                expectedCounts[i] = end - start + 1;
+            }
+
+            long[] scanLatencies = new long[scanOps];
+            long scanElapsed = 0;
+
+            for (int i = 0; i < scanOps; i++) {
+                long opStart = System.nanoTime();
+                List<Entry> results = engine.scan(scanFrom[i], scanTo[i]);
+                scanLatencies[i] = System.nanoTime() - opStart;
+
+                scanElapsed += scanLatencies[i];
+
+                if (results.size() != expectedCounts[i]) {
+                    throw new IllegalStateException(
+                            "range scan returned wrong number of keys!");
+                }
+            }
+
             System.out.println("FlashKV benchmark — " + numOps + " ops, "
                     + VALUE_SIZE + "-byte values");
             System.out.println(engine.stats());
@@ -90,6 +124,7 @@ public final class Benchmark {
             report("writes      ", numOps, writeElapsed, writeLatencies);
             report("random reads", numOps, readElapsed, readLatencies);
             report("read misses ", missOps, missElapsed, null);
+            report("range scans ", scanOps, scanElapsed, scanLatencies);
         } finally {
             deleteRecursively(dir);
         }
