@@ -61,6 +61,7 @@ public final class EngineTest {
         deleteRejectsInvalidUnicodeKey();
         scanRejectsInvalidUnicodeBounds();
         validSurrogatePairsWorkAcrossFlush();
+        keysUseStringOrderAcrossCompaction();
         tableLeftHalfWrittenByACrashIsRemovedOnOpen();
         flushAndCompactionLeaveNoTemporaryFile();
         failedTableWriteLeavesNoFile();
@@ -1078,6 +1079,54 @@ public final class EngineTest {
         }
     }
 
+
+    private static void keysUseStringOrderAcrossCompaction() throws IOException {
+        Path dir = tempDir();
+        var expected = new java.util.TreeMap<String, byte[]>();
+        var prefixes = List.of("\uD83D\uDE00", "\uFF01");
+        try {
+            try (LSMEngine engine = LSMEngine.open(dir)) {
+                for (int table = 0; table < 2; table++) {
+                    for (String prefix : prefixes) {
+                        for (int i = table; i < 40; i += 2) {
+                            String key = prefix + i;
+                            byte[] value = key.getBytes(StandardCharsets.UTF_8);
+                            engine.put(key, value);
+                            expected.put(key, value);
+                        }
+                    }
+                    engine.flush();
+                }
+            }
+            for (int pass = 0; pass < 2; pass++) {
+                try (LSMEngine engine = LSMEngine.open(dir)) {
+                    for (String prefix : prefixes) {
+                        for (String suffix : List.of("0", "1", "40")) {
+                            String key = prefix + suffix;
+                            byte[] value = ("updated" + pass + key).getBytes(StandardCharsets.UTF_8);
+                            engine.put(key, value);
+                            expected.put(key, value);
+                        }
+                    }
+                    for (var entry : expected.entrySet()) {
+                        assertArrayEquals(entry.getValue(), engine.get(entry.getKey()),
+                                "get in String order: " + entry.getKey());
+                    }
+                    for (String prefix : List.of("", prefixes.get(0), prefixes.get(1))) {
+                        var keys = expected.keySet().stream().filter(k -> k.startsWith(prefix)).toList();
+                        var actual = engine.scan(keys.getFirst(), keys.getLast()).stream()
+                                .map(Entry::key).toList();
+                        assertTrue(keys.equals(actual), "wrong scan order for prefix [" + prefix + "]");
+                    }
+                    if (pass == 0) {
+                        engine.compact();
+                    }
+                }
+            }
+        } finally {
+            deleteRecursively(dir);
+        }
+    }
 
     private static void repeatedOverwritesKeepWalBounded() throws IOException {
 

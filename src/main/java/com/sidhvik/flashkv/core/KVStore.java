@@ -39,6 +39,8 @@ public interface KVStore extends Closeable {
 
     /**
      * Ordered range scan over [from, to], both bounds inclusive.
+     * Keys follow {@link String#compareTo(String)} order, so {@code user:10}
+     * precedes {@code user:9}. Returns an empty list if {@code from} follows {@code to}.
      *
      * @throws IllegalArgumentException if {@code from} or {@code to} is null
      *                                  or contains an unpaired surrogate
