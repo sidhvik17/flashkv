@@ -18,6 +18,7 @@ public final class WALTest {
 
     public static void run() throws IOException {
         appendAndReplay();
+        tornTailDoesNotAllocatePayload();
         payloadSizeLimit();
         tornTailIsIgnored();
         failedRecoveryLeavesLogAlone();
@@ -49,6 +50,36 @@ public final class WALTest {
         assertTrue(replayed.containsKey("key-5") && replayed.get("key-5") == null,
                 "tombstone replayed as null value");
         Files.delete(path);
+    }
+
+    private static void tornTailDoesNotAllocatePayload() throws IOException {
+        Path path = Files.createTempFile("flashkv-wal", ".log");
+        try {
+            try (WriteAheadLog wal = new WriteAheadLog(path)) {
+                wal.append("large", new byte[8 * 1024 * 1024]);
+                wal.append("small", new byte[]{1});
+            }
+            try (var out = new java.io.DataOutputStream(new FileOutputStream(path.toFile(), true))) {
+                out.writeInt(4 * 1024 * 1024);
+                out.write(new byte[5]);
+            }
+
+            var bean = (com.sun.management.ThreadMXBean) java.lang.management.ManagementFactory.getThreadMXBean();
+            long[] afterSmall = new long[1];
+            List<String> keys = new ArrayList<>();
+            WriteAheadLog.replay(path, (key, value) -> {
+                keys.add(key);
+                if (key.equals("small")) {
+                    afterSmall[0] = bean.getCurrentThreadAllocatedBytes();
+                }
+            });
+            long allocated = bean.getCurrentThreadAllocatedBytes() - afterSmall[0];
+
+            assertEquals(List.of("large", "small"), keys, "both intact records replayed");
+            assertTrue(allocated < 1024 * 1024, "torn tail allocated " + allocated + " bytes");
+        } finally {
+            Files.deleteIfExists(path);
+        }
     }
 
     private static void payloadSizeLimit() throws IOException {

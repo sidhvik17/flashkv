@@ -92,6 +92,7 @@ public final class WriteAheadLog implements Closeable {
             return 0;
         }
         int replayed = 0;
+        long fileSize = Files.size(path);
         long validBytes = 0;
         try (DataInputStream in = new DataInputStream(
                 new BufferedInputStream(new FileInputStream(path.toFile())))) {
@@ -102,7 +103,8 @@ public final class WriteAheadLog implements Closeable {
                 } catch (EOFException endOfLog) {
                     break;
                 }
-                if (length <= 0 || length > MAX_SANE_RECORD_BYTES) {
+                if (length <= 0 || length > MAX_SANE_RECORD_BYTES
+                        || length > fileSize - validBytes - 2L * Integer.BYTES) {
                     break;
                 }
                 int storedCrc;
