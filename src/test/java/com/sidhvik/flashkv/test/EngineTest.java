@@ -1,6 +1,8 @@
 package com.sidhvik.flashkv.test;
 
+import com.sidhvik.flashkv.compaction.MergedIterator;
 import com.sidhvik.flashkv.core.Entry;
+import com.sidhvik.flashkv.core.EntryIterator;
 import com.sidhvik.flashkv.engine.LSMEngine;
 import com.sidhvik.flashkv.sstable.SSTableWriter;
 
@@ -39,6 +41,12 @@ public final class EngineTest {
         compactionKeepsNoEmptyTable();
         compactingCleanSingleTableLeavesItAlone();
         scanMergesAllLayers();
+        iteratorEmptyAndBoundaryCases();
+        iteratorMergesOverlappingLayersAndTombstones();
+        iteratorCopiesValuesSafely();
+        iteratorSeesSnapshotAcrossWritesFlushAndCompaction();
+        mergedIteratorIsLazyAndClosesOnError();
+        iteratorRejectsInvalidBoundsAndClosedEngine();
         directoryLockRejectsSecondEngine();
         failedCloseReleasesLockAndRecoversData();
         openRejectsInvalidConfigBeforeCreatingDirectory();
@@ -852,6 +860,285 @@ public final class EngineTest {
                 }
                 previous = entry.key();
             }
+        } finally {
+            deleteRecursively(dir);
+        }
+    }
+
+    private static void iteratorEmptyAndBoundaryCases() throws IOException {
+        Path dir = tempDir();
+        try (LSMEngine engine = LSMEngine.open(dir)) {
+            try (EntryIterator it = engine.iterator("a", "z")) {
+                assertTrue(!it.hasNext(), "empty store yields no entries");
+            }
+            try (EntryIterator it = engine.iterator("z", "a")) {
+                assertTrue(!it.hasNext(), "inverted range on empty store yields no entries");
+            }
+
+            engine.put(key(10), value(10));
+            engine.put(key(20), value(20));
+            engine.flush();
+            engine.put(key(30), value(30));
+
+            try (EntryIterator it = engine.iterator(key(30), key(10))) {
+                assertTrue(!it.hasNext(), "inverted range yields no entries");
+            }
+            try (EntryIterator it = engine.iterator(key(11), key(19))) {
+                assertTrue(!it.hasNext(), "empty gap range yields no entries");
+            }
+            try (EntryIterator it = engine.iterator(key(10), key(10))) {
+                assertTrue(it.hasNext(), "single-key hit in SSTable");
+                assertEquals(new Entry(key(10), value(10)), it.next(), "single-key SSTable entry");
+                assertTrue(!it.hasNext(), "single-key SSTable exhausted");
+            }
+            try (EntryIterator it = engine.iterator(key(30), key(30))) {
+                assertTrue(it.hasNext(), "single-key hit in memtable");
+                assertEquals(new Entry(key(30), value(30)), it.next(), "single-key memtable entry");
+                assertTrue(!it.hasNext(), "single-key memtable exhausted");
+            }
+            try (EntryIterator it = engine.iterator(key(15), key(15))) {
+                assertTrue(!it.hasNext(), "single-key miss yields no entries");
+            }
+        } finally {
+            deleteRecursively(dir);
+        }
+    }
+
+    private static void iteratorMergesOverlappingLayersAndTombstones() throws IOException {
+        Path dir = tempDir();
+        try (LSMEngine engine = LSMEngine.open(dir)) {
+            for (int i = 0; i < 10; i++) {
+                engine.put(key(i), value(i));
+            }
+            engine.flush();
+
+            engine.put(key(3), "sst2-3".getBytes(StandardCharsets.UTF_8));
+            engine.delete(key(4));
+            engine.put(key(11), value(11));
+            engine.flush();
+
+            engine.put(key(3), "mem-3".getBytes(StandardCharsets.UTF_8));
+            engine.delete(key(7));
+            engine.put(key(10), value(10));
+
+            List<Entry> streamed = new java.util.ArrayList<>();
+            try (EntryIterator it = engine.iterator(key(0), key(11))) {
+                while (it.hasNext()) {
+                    streamed.add(it.next());
+                }
+            }
+
+            List<Entry> expected = List.of(
+                    new Entry(key(0), value(0)),
+                    new Entry(key(1), value(1)),
+                    new Entry(key(2), value(2)),
+                    new Entry(key(3), "mem-3".getBytes(StandardCharsets.UTF_8)),
+                    new Entry(key(5), value(5)),
+                    new Entry(key(6), value(6)),
+                    new Entry(key(8), value(8)),
+                    new Entry(key(9), value(9)),
+                    new Entry(key(10), value(10)),
+                    new Entry(key(11), value(11))
+            );
+            assertEquals(expected, streamed, "iterator returns exact merged keys and values in order");
+            assertEquals(expected, engine.scan(key(0), key(11)), "scan matches iterator");
+
+            try (EntryIterator it = engine.iterator(key(4), key(4))) {
+                assertTrue(!it.hasNext(), "deleted SSTable key excluded from iterator");
+            }
+            try (EntryIterator it = engine.iterator(key(7), key(7))) {
+                assertTrue(!it.hasNext(), "memtable tombstone excluded from iterator");
+            }
+        } finally {
+            deleteRecursively(dir);
+        }
+    }
+
+    private static void iteratorCopiesValuesSafely() throws IOException {
+        Path dir = tempDir();
+        try (LSMEngine engine = LSMEngine.open(dir)) {
+            engine.put("a", "one".getBytes(StandardCharsets.UTF_8));
+            engine.flush();
+            engine.put("b", "two".getBytes(StandardCharsets.UTF_8));
+
+            try (EntryIterator it = engine.iterator("a", "z")) {
+                Entry first = it.next();
+                Entry second = it.next();
+                first.value()[0] = 'X';
+                second.value()[0] = 'Y';
+                assertTrue(!it.hasNext(), "two entries scanned");
+            }
+
+            assertArrayEquals("one".getBytes(StandardCharsets.UTF_8), engine.get("a"),
+                    "mutating SSTable entry from iterator does not affect store");
+            assertArrayEquals("two".getBytes(StandardCharsets.UTF_8), engine.get("b"),
+                    "mutating memtable entry from iterator does not affect store");
+        } finally {
+            deleteRecursively(dir);
+        }
+    }
+
+    private static void iteratorSeesSnapshotAcrossWritesFlushAndCompaction() throws IOException {
+        Path dir = tempDir();
+        LSMEngine.Config config = new LSMEngine.Config();
+        config.compactionThreshold = 100;
+        try (LSMEngine engine = LSMEngine.open(dir, config)) {
+            // SSTable 1: keys 0..2.
+            engine.put(key(0), "sst1-0".getBytes(StandardCharsets.UTF_8));
+            engine.put(key(1), "sst1-1".getBytes(StandardCharsets.UTF_8));
+            engine.put(key(2), "sst1-2".getBytes(StandardCharsets.UTF_8));
+            engine.flush();
+
+            // SSTable 2: overwrite key 1, add key 3.
+            engine.put(key(1), "sst2-1".getBytes(StandardCharsets.UTF_8));
+            engine.put(key(3), "sst2-3".getBytes(StandardCharsets.UTF_8));
+            engine.flush();
+
+            // Memtable: delete key 2, add key 4.
+            engine.delete(key(2));
+            engine.put(key(4), "mem-4".getBytes(StandardCharsets.UTF_8));
+            assertEquals(2L, tableCount(dir), "two uncompacted SSTables before opening iterator");
+
+            List<Entry> expectedSnapshot = List.of(
+                    new Entry(key(0), "sst1-0".getBytes(StandardCharsets.UTF_8)),
+                    new Entry(key(1), "sst2-1".getBytes(StandardCharsets.UTF_8)),
+                    new Entry(key(3), "sst2-3".getBytes(StandardCharsets.UTF_8)),
+                    new Entry(key(4), "mem-4".getBytes(StandardCharsets.UTF_8))
+            );
+
+            // Open iterator, then mutate, delete, flush, and compact while it is still open.
+            try (EntryIterator it = engine.iterator(key(0), key(5))) {
+                // Later writes and deletes must not appear in the open iterator.
+                engine.put(key(0), "after-0".getBytes(StandardCharsets.UTF_8));
+                engine.delete(key(1));
+                engine.put(key(4), "after-4".getBytes(StandardCharsets.UTF_8));
+                engine.put(key(5), "after-5".getBytes(StandardCharsets.UTF_8));
+
+                // Flush and compact while iterator is open (deletes superseded SSTables on Windows too).
+                engine.flush();
+                assertEquals(3L, tableCount(dir), "three tables after flush");
+                engine.compact();
+                assertEquals(1L, tableCount(dir), "compaction removed old tables while iterator was open");
+
+                List<Entry> actual = new java.util.ArrayList<>();
+                while (it.hasNext()) {
+                    actual.add(it.next());
+                }
+                assertEquals(expectedSnapshot, actual,
+                        "open iterator sees exact snapshot across writes, flush, and compaction");
+            }
+
+            // A new iterator sees the updated state.
+            List<Entry> after = engine.scan(key(0), key(5));
+            assertEquals(List.of(
+                    new Entry(key(0), "after-0".getBytes(StandardCharsets.UTF_8)),
+                    new Entry(key(3), "sst2-3".getBytes(StandardCharsets.UTF_8)),
+                    new Entry(key(4), "after-4".getBytes(StandardCharsets.UTF_8)),
+                    new Entry(key(5), "after-5".getBytes(StandardCharsets.UTF_8))
+            ), after, "new scan sees writes made after the snapshot");
+        } finally {
+            deleteRecursively(dir);
+        }
+    }
+
+    private static void mergedIteratorIsLazyAndClosesOnError() throws IOException {
+        final int totalPerSource = 1_000;
+        int[] pulls = new int[2];
+        boolean[] closed = new boolean[2];
+
+        EntryIterator sourceA = countingIterator("a", totalPerSource, 0, pulls, closed, -1, false);
+        EntryIterator sourceB = countingIterator("b", totalPerSource, 1, pulls, closed, -1, false);
+
+        try (MergedIterator merged = new MergedIterator(List.of(
+                new MergedIterator.Source(sourceA, 2),
+                new MergedIterator.Source(sourceB, 1)), true)) {
+            assertEquals(0, pulls[0], "source A not pulled on construction");
+            assertEquals(0, pulls[1], "source B not pulled on construction");
+
+            assertTrue(merged.hasNext(), "merged has first entry");
+            Entry first = merged.next();
+            assertEquals("a-0000", first.key(), "first merged entry");
+
+            assertTrue(pulls[0] <= 3, "source A pulled lazily, got " + pulls[0]);
+            assertTrue(pulls[1] <= 2, "source B pulled lazily, got " + pulls[1]);
+        }
+        assertTrue(closed[0], "source A closed on early exit");
+        assertTrue(closed[1], "source B closed on early exit");
+
+        int[] errPulls = new int[2];
+        boolean[] errClosed = new boolean[2];
+        EntryIterator ok = countingIterator("a", 10, 0, errPulls, errClosed, -1, true);
+        EntryIterator failing = countingIterator("b", 10, 1, errPulls, errClosed, 0, false);
+
+        boolean failed = false;
+        try (MergedIterator merged = new MergedIterator(List.of(
+                new MergedIterator.Source(ok, 2),
+                new MergedIterator.Source(failing, 1)), true)) {
+            merged.hasNext();
+        } catch (IllegalStateException expected) {
+            failed = true;
+            assertEquals("boom", expected.getMessage(), "original error preserved");
+            assertTrue(expected.getSuppressed().length == 1, "close failure attached as suppressed");
+        }
+        assertTrue(failed, "merged iterator propagates source error");
+        assertTrue(errClosed[0], "first source closed after second source fails");
+        assertTrue(errClosed[1], "failing source closed after error");
+    }
+
+    private static EntryIterator countingIterator(String prefix, int count, int id,
+                                                  int[] pulls, boolean[] closed,
+                                                  int failAt, boolean failOnClose) {
+        return new EntryIterator() {
+            private int index = 0;
+
+            @Override
+            public boolean hasNext() {
+                return index < count;
+            }
+
+            @Override
+            public Entry next() {
+                if (index == failAt) {
+                    throw new IllegalStateException("boom");
+                }
+                int current = index++;
+                pulls[id]++;
+                return new Entry(String.format("%s-%04d", prefix, current), value(current));
+            }
+
+            @Override
+            public void close() throws IOException {
+                closed[id] = true;
+                if (failOnClose) {
+                    throw new IOException("close failed");
+                }
+            }
+        };
+    }
+
+    private static void iteratorRejectsInvalidBoundsAndClosedEngine() throws IOException {
+        Path dir = tempDir();
+        LSMEngine closedEngine;
+        try (LSMEngine engine = LSMEngine.open(dir)) {
+            assertRejectsIllegalArg(() -> engine.iterator(null, "z"), "from", "iterator(null, z)");
+            assertRejectsIllegalArg(() -> engine.iterator("a", null), "to", "iterator(a, null)");
+            for (String bad : INVALID_UNICODE_KEYS) {
+                assertRejectsIllegalArg(() -> engine.iterator(bad, "z"), "from", "iterator(invalid, z)");
+                assertRejectsIllegalArg(() -> engine.iterator("a", bad), "to", "iterator(a, invalid)");
+            }
+            engine.put("k", "v".getBytes(StandardCharsets.UTF_8));
+            assertRejectsIllegalArg(() -> engine.iterator(null, "z"), "from", "iterator(null, z) non-empty");
+            assertRejectsIllegalArg(() -> engine.iterator("a", null), "to", "iterator(a, null) non-empty");
+            closedEngine = engine;
+        }
+        try {
+            boolean threw = false;
+            try (EntryIterator ignored = closedEngine.iterator("a", "z")) {
+                // must not get here
+            } catch (IllegalStateException expected) {
+                threw = true;
+            }
+            assertTrue(threw, "iterator on closed engine throws IllegalStateException");
         } finally {
             deleteRecursively(dir);
         }

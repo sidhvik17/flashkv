@@ -1,6 +1,7 @@
 package com.sidhvik.flashkv.sstable;
 
 import com.sidhvik.flashkv.core.Entry;
+import com.sidhvik.flashkv.core.EntryIterator;
 import com.sidhvik.flashkv.core.SearchResult;
 import com.sidhvik.flashkv.filter.BloomFilter;
 
@@ -8,13 +9,13 @@ import java.io.BufferedInputStream;
 import java.io.ByteArrayInputStream;
 import java.io.Closeable;
 import java.io.DataInputStream;
-import java.io.FileInputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.RandomAccessFile;
 import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.Iterator;
 import java.util.NoSuchElementException;
 
 /**
@@ -142,6 +143,9 @@ public final class SSTableReader implements Closeable {
      * `from` instead of scanning from the start of the file.
      */
     public DataIterator rangeIterator(String from, String to) throws IOException {
+        if (from.compareTo(to) > 0) {
+            return new DataIterator(path, 0, from, to, 0);
+        }
         int blockIndex = floorIndex(from);
         long startOffset = blockIndex < 0 ? 0 : indexOffsets[blockIndex];
         return new DataIterator(path, indexOffset, from, to, startOffset);
@@ -193,10 +197,13 @@ public final class SSTableReader implements Closeable {
     }
 
     /**
-     * Streaming iterator over the data block with its own file handle, so it
-     * never disturbs the shared random-access handle used by point lookups.
+     * Streaming iterator over the data block with its own file handle opened via
+     * {@link Files#newInputStream(Path)}, so it never disturbs the shared
+     * random-access handle used by point lookups and allows compaction to delete
+     * superseded SSTable files while open (including on Windows).
      */
-    public static final class DataIterator implements Iterator<Entry>, Closeable {
+    public static final class DataIterator implements EntryIterator {
+        private final Path path;
         private final DataInputStream in;
         private final long dataEnd;
         private final String toInclusive;
@@ -211,26 +218,55 @@ public final class SSTableReader implements Closeable {
 
         private DataIterator(Path path, long dataEnd, String fromInclusive, String toInclusive,
                              long startOffset) throws IOException {
+            this.path = path;
             this.dataEnd = dataEnd;
             this.toInclusive = toInclusive;
-            this.in = new DataInputStream(new BufferedInputStream(new FileInputStream(path.toFile())));
-            in.skipNBytes(startOffset);
             this.position = startOffset;
-            advance(fromInclusive);
+            if (startOffset >= dataEnd) {
+                this.in = null;
+                this.closed = true;
+                return;
+            }
+            InputStream raw = Files.newInputStream(path);
+            DataInputStream stream;
+            try {
+                stream = new DataInputStream(new BufferedInputStream(raw));
+            } catch (Throwable e) {
+                try {
+                    raw.close();
+                } catch (IOException closeFailure) {
+                    e.addSuppressed(closeFailure);
+                }
+                throw e;
+            }
+            this.in = stream;
+            try {
+                in.skipNBytes(startOffset);
+                advance(fromInclusive);
+            } catch (Throwable e) {
+                close();
+                throw e;
+            }
         }
 
         private void advance(String fromInclusive) throws IOException {
             while (position < dataEnd) {
                 int keyLength = in.readInt();
+                if (keyLength < 0) {
+                    throw new IOException("Negative key length in SSTable: " + path);
+                }
                 byte[] keyBytes = new byte[keyLength];
                 in.readFully(keyBytes);
                 int valueLength = in.readInt();
+                if (valueLength < -1) {
+                    throw new IOException("Invalid value length in SSTable: " + path);
+                }
                 byte[] value = null;
                 if (valueLength >= 0) {
                     value = new byte[valueLength];
                     in.readFully(value);
                 }
-                position += 4 + keyLength + 4 + Math.max(0, valueLength);
+                position += 4L + keyLength + 4L + Math.max(0, valueLength);
                 String key = new String(keyBytes, StandardCharsets.UTF_8);
                 if (fromInclusive != null && key.compareTo(fromInclusive) < 0) {
                     continue;
@@ -259,7 +295,11 @@ public final class SSTableReader implements Closeable {
             try {
                 advance(null);
             } catch (IOException e) {
+                close();
                 throw new UncheckedIOException(e);
+            } catch (Throwable e) {
+                close();
+                throw e;
             }
             return current;
         }
@@ -270,10 +310,13 @@ public final class SSTableReader implements Closeable {
                 return;
             }
             closed = true;
-            try {
-                in.close();
-            } catch (IOException ignored) {
-                // Best effort: the stream is read-only.
+            nextEntry = null;
+            if (in != null) {
+                try {
+                    in.close();
+                } catch (IOException ignored) {
+                    // Best effort: the stream is read-only.
+                }
             }
         }
     }

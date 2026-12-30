@@ -4,6 +4,7 @@ import com.sidhvik.flashkv.cache.LRUCache;
 import com.sidhvik.flashkv.compaction.Compactor;
 import com.sidhvik.flashkv.compaction.MergedIterator;
 import com.sidhvik.flashkv.core.Entry;
+import com.sidhvik.flashkv.core.EntryIterator;
 import com.sidhvik.flashkv.core.KVStore;
 import com.sidhvik.flashkv.core.SearchResult;
 import com.sidhvik.flashkv.memtable.SkipListMemtable;
@@ -20,6 +21,7 @@ import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.Iterator;
 import java.util.List;
 
 /**
@@ -183,24 +185,74 @@ public final class LSMEngine implements KVStore {
 
     @Override
     public synchronized List<Entry> scan(String from, String to) throws IOException {
-        requireOpen();
-        requireValidKey(from, "from");
-        requireValidKey(to, "to");
-        List<MergedIterator.Source> sources = new ArrayList<>();
-        sources.add(new MergedIterator.Source(
-                memtable.rangeIterator(from, to), Long.MAX_VALUE));
-        for (SSTableReader table : sstables) {
-            sources.add(new MergedIterator.Source(
-                    table.rangeIterator(from, to), table.sequence()));
-        }
         List<Entry> results = new ArrayList<>();
-        try (MergedIterator merged = new MergedIterator(sources, true)) {
-            while (merged.hasNext()) {
-                Entry entry = merged.next();
-                results.add(copyEntry(entry));
+        try (EntryIterator it = iterator(from, to)) {
+            while (it.hasNext()) {
+                results.add(it.next());
             }
         }
         return results;
+    }
+
+    @Override
+    public synchronized EntryIterator iterator(String from, String to) throws IOException {
+        requireOpen();
+        requireValidKey(from, "from");
+        requireValidKey(to, "to");
+        if (from.compareTo(to) > 0) {
+            return EntryIterator.empty();
+        }
+        // Snapshot the memtable range so later writes, deletes, or flushes
+        // cannot change what an open iterator sees.
+        List<Entry> memtableSnapshot = new ArrayList<>();
+        Iterator<Entry> memtableEntries = memtable.rangeIterator(from, to);
+        while (memtableEntries.hasNext()) {
+            memtableSnapshot.add(copyEntry(memtableEntries.next()));
+        }
+
+        List<MergedIterator.Source> sources = new ArrayList<>(1 + sstables.size());
+        sources.add(new MergedIterator.Source(memtableSnapshot.iterator(), Long.MAX_VALUE));
+        try {
+            for (SSTableReader table : sstables) {
+                sources.add(new MergedIterator.Source(
+                        table.rangeIterator(from, to), table.sequence()));
+            }
+        } catch (Throwable e) {
+            closeSources(sources, e);
+            throw e;
+        }
+        return new CopyingEntryIterator(new MergedIterator(sources, true));
+    }
+
+    private static void closeSources(List<MergedIterator.Source> sources, Throwable failure) {
+        for (MergedIterator.Source source : sources) {
+            if (source.iterator() instanceof AutoCloseable closeable) {
+                closeResource(closeable, failure);
+            }
+        }
+    }
+
+    private static final class CopyingEntryIterator implements EntryIterator {
+        private final MergedIterator delegate;
+
+        CopyingEntryIterator(MergedIterator delegate) {
+            this.delegate = delegate;
+        }
+
+        @Override
+        public boolean hasNext() {
+            return delegate.hasNext();
+        }
+
+        @Override
+        public Entry next() {
+            return copyEntry(delegate.next());
+        }
+
+        @Override
+        public void close() throws IOException {
+            delegate.close();
+        }
     }
 
     /** Force the memtable to disk regardless of size. */

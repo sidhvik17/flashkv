@@ -1,9 +1,11 @@
 package com.sidhvik.flashkv.compaction;
 
 import com.sidhvik.flashkv.core.Entry;
+import com.sidhvik.flashkv.core.EntryIterator;
 
 import java.io.Closeable;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.Iterator;
@@ -25,7 +27,7 @@ import java.util.PriorityQueue;
  * With dropTombstones enabled (compaction into a full merge, or user-facing
  * scans), deleted keys vanish from the output entirely.
  */
-public final class MergedIterator implements Iterator<Entry>, Closeable {
+public final class MergedIterator implements EntryIterator {
 
     /** One sorted input stream plus its recency (higher = newer data). */
     public record Source(Iterator<Entry> iterator, long recency) {
@@ -58,31 +60,52 @@ public final class MergedIterator implements Iterator<Entry>, Closeable {
     private final boolean dropTombstones;
     private Entry nextEntry;
     private String lastEmittedKey;
+    private boolean initialized;
+    private boolean closed;
 
     public MergedIterator(List<Source> sources, boolean dropTombstones) {
         this.sources = new ArrayList<>(sources);
         this.dropTombstones = dropTombstones;
-        for (Source source : sources) {
-            Cursor cursor = new Cursor(source.iterator(), source.recency());
-            if (cursor.advance()) {
-                heap.add(cursor);
-            }
+    }
+
+    private void ensureInitialized() {
+        if (initialized || closed) {
+            return;
         }
-        computeNext();
+        initialized = true;
+        try {
+            for (Source source : sources) {
+                Cursor cursor = new Cursor(source.iterator(), source.recency());
+                if (cursor.advance()) {
+                    heap.add(cursor);
+                }
+            }
+            computeNext();
+        } catch (Throwable e) {
+            closeOnError(e);
+            throw e;
+        }
     }
 
     @Override
     public boolean hasNext() {
+        ensureInitialized();
         return nextEntry != null;
     }
 
     @Override
     public Entry next() {
+        ensureInitialized();
         if (nextEntry == null) {
             throw new NoSuchElementException();
         }
         Entry result = nextEntry;
-        computeNext();
+        try {
+            computeNext();
+        } catch (Throwable e) {
+            closeOnError(e);
+            throw e;
+        }
         return result;
     }
 
@@ -104,14 +127,55 @@ public final class MergedIterator implements Iterator<Entry>, Closeable {
             nextEntry = entry;
             return;
         }
+        closeAfterExhaustion();
+    }
+
+    private void closeAfterExhaustion() {
+        try {
+            close();
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    private void closeOnError(Throwable cause) {
+        try {
+            close();
+        } catch (Throwable closeFailure) {
+            if (closeFailure != cause) {
+                cause.addSuppressed(closeFailure);
+            }
+        }
     }
 
     @Override
     public void close() throws IOException {
+        if (closed) {
+            return;
+        }
+        closed = true;
+        nextEntry = null;
+        heap.clear();
+        Throwable failure = null;
         for (Source source : sources) {
             if (source.iterator() instanceof Closeable closeable) {
-                closeable.close();
+                try {
+                    closeable.close();
+                } catch (Throwable e) {
+                    if (failure == null) {
+                        failure = e;
+                    } else if (failure != e) {
+                        failure.addSuppressed(e);
+                    }
+                }
             }
+        }
+        switch (failure) {
+            case null -> {}
+            case IOException e -> throw e;
+            case RuntimeException e -> throw e;
+            case Error e -> throw e;
+            default -> throw new IOException(failure);
         }
     }
 }

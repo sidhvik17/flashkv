@@ -1,13 +1,13 @@
 package com.sidhvik.flashkv.cli;
 
 import com.sidhvik.flashkv.core.Entry;
+import com.sidhvik.flashkv.core.EntryIterator;
 import com.sidhvik.flashkv.engine.LSMEngine;
 
 import java.io.InputStream;
 import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
-import java.util.List;
 import java.util.Scanner;
 
 /** Interactive REPL over the engine. Usage: java ... FlashKV [dataDir] */
@@ -166,11 +166,15 @@ public final class FlashKV {
                     out.println("Usage: scan <from> <to>");
                     break;
                 }
-                List<Entry> entries = engine.scan(from.key(), to.key());
-                for (Entry entry : entries) {
-                    out.println(entry.key() + " = " + new String(entry.value(), StandardCharsets.UTF_8));
+                long count = 0;
+                try (EntryIterator entries = engine.iterator(from.key(), to.key())) {
+                    while (entries.hasNext()) {
+                        Entry entry = entries.next();
+                        out.println(entry.key() + " = " + new String(entry.value(), StandardCharsets.UTF_8));
+                        count++;
+                    }
                 }
-                out.println("(" + entries.size() + " entries)");
+                out.println("(" + count + " entries)");
             }
             case "stats" -> out.println(engine.stats());
             case "flush" -> {

@@ -44,4 +44,26 @@ public interface KVStore extends Closeable {
      *                                  or contains an unpaired surrogate
      */
     List<Entry> scan(String from, String to) throws IOException;
+
+    /**
+     * Streaming ordered range scan over [from, to], both bounds inclusive.
+     *
+     * <p>Streams SSTable entries from disk instead of materializing the full
+     * range in memory. The iterator sees a point-in-time snapshot of the store
+     * taken when this method returns:
+     * <ul>
+     *   <li>Subsequent writes, overwrites, or deletes are not visible to an open iterator
+     *       (the memtable entries in range are copied when opening the iterator).</li>
+     *   <li>Subsequent flushes do not affect an open iterator.</li>
+     *   <li>Subsequent compactions may delete superseded SSTable files while the iterator
+     *       is open (including on Windows); the open stream continues reading until done.</li>
+     * </ul>
+     *
+     * <p>Each returned entry carries a defensive copy of its value. Callers must
+     * close the returned iterator (for example with try-with-resources).
+     *
+     * @throws IllegalArgumentException if {@code from} or {@code to} is null
+     *                                  or contains an unpaired surrogate
+     */
+    EntryIterator iterator(String from, String to) throws IOException;
 }
