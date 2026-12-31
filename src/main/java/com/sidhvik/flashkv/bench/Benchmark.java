@@ -5,11 +5,9 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.Comparator;
-import java.util.List;
 import java.util.Random;
 import java.util.stream.Stream;
 
-import com.sidhvik.flashkv.core.Entry;
 import com.sidhvik.flashkv.engine.LSMEngine;
 
 /**
@@ -20,7 +18,7 @@ import com.sidhvik.flashkv.engine.LSMEngine;
  *                    flushes and compactions)
  *   2. random hits — N gets of existing keys (cache + bloom + sparse index)
  *   3. misses      — N/10 gets of absent keys, at least 1 (bloom filter fast path)
- *   4. range scans  — N/100 scans of up to 100 consecutive keys
+ *   4. range scans — N/100 scans of up to 100 consecutive keys (at least 1)
  */
 public final class Benchmark {
 
@@ -106,12 +104,12 @@ public final class Benchmark {
 
             for (int i = 0; i < scanOps; i++) {
                 long opStart = System.nanoTime();
-                List<Entry> results = engine.scan(scanFrom[i], scanTo[i]);
+                int found = engine.scan(scanFrom[i], scanTo[i]).size();
                 scanLatencies[i] = System.nanoTime() - opStart;
 
                 scanElapsed += scanLatencies[i];
 
-                if (results.size() != expectedCounts[i]) {
+                if (found != expectedCounts[i]) {
                     throw new IllegalStateException(
                             "range scan returned wrong number of keys!");
                 }

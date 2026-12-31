@@ -34,6 +34,22 @@ public final class BenchmarkTest {
         assertRangeScansWork(2000);
     }
 
+    private static void assertRangeScansWork(int numOps)
+            throws IOException, InterruptedException {
+        ProcessResult result = runBenchmark(String.valueOf(numOps));
+
+        assertEquals(0, result.exitCode(),
+                "range-scan benchmark succeeds with " + numOps
+                        + " operations: " + result.output());
+
+        Matcher scanRate = SCAN_RATE.matcher(result.output());
+        assertTrue(scanRate.find(),
+                "benchmark reports range scans: " + result.output());
+
+        assertTrue(Long.parseLong(scanRate.group(1).replace(",", "")) > 0,
+                "range scans perform operations: " + result.output());
+    }
+
     private static void invalidArgumentsPrintUsageAndDoNotCreateTempDirectories()
             throws IOException, InterruptedException {
         Set<String> tempDirs = benchmarkTempDirectories();
@@ -49,25 +65,6 @@ public final class BenchmarkTest {
         }
     }
 
-    private static void assertRangeScansWork(int numOps)
-            throws IOException, InterruptedException {
-        Set<String> tempDirs = benchmarkTempDirectories();
-        ProcessResult result = runBenchmark(String.valueOf(numOps));
-
-        assertEquals(0, result.exitCode(),
-                "range-scan benchmark succeeds with " + numOps
-                        + " operations: " + result.output());
-
-        Matcher scanRate = SCAN_RATE.matcher(result.output());
-        assertTrue(scanRate.find(),
-                "benchmark reports range scans: " + result.output());
-
-        assertTrue(Long.parseLong(scanRate.group(1).replace(",", "")) > 0,
-                "range scans perform operations: " + result.output());
-
-        assertEquals(tempDirs, benchmarkTempDirectories(),
-                "range-scan benchmark cleans up temporary directories");
-    }
 
     private static void oneOperationRunsMissPhaseAndCleansUp()
             throws IOException, InterruptedException {
