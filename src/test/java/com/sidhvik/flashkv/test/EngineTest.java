@@ -39,6 +39,7 @@ public final class EngineTest {
         compactionKeepsNoEmptyTable();
         compactingCleanSingleTableLeavesItAlone();
         scanMergesAllLayers();
+        scanOrdersKeysWithEmojis();
         directoryLockRejectsSecondEngine();
         failedCloseReleasesLockAndRecoversData();
         openRejectsInvalidConfigBeforeCreatingDirectory();
@@ -1073,6 +1074,70 @@ public final class EngineTest {
                 assertNull(reopened.get(emoji), "deleted emoji stays deleted after reopen");
                 assertArrayEquals(prefixedVal, reopened.get(prefixed), "other emoji key remains intact");
             }
+        } finally {
+            deleteRecursively(dir);
+        }
+    }
+
+    private static void scanOrdersKeysWithEmojis() throws IOException {
+        Path dir = tempDir();
+        try (LSMEngine engine = LSMEngine.open(dir)) {
+            // Test keys with various emojis and their lexicographic ordering
+            // Emoji code points affect ordering: U+1F4A9 < U+1F600 < U+1F603 < U+1F680
+            String[] keys = {
+                "\uD83D\uDE00",      // 😀 U+1F600 grinning face
+                "\uD83D\uDE03",      // 😃 U+1F603 grinning face with big eyes
+                "\uD83D\uDE80",      // 🚀 U+1F680 rocket
+                "\uD83D\uDCA9",      // 💩 U+1F4A9 pile of poo
+                "a\uD83D\uDE00",     // a😀
+                "a\uD83D\uDE03",     // a😃
+                "user:\uD83D\uDE80:end", // user:🚀:end
+                "z\uD83D\uDE00",     // z😀
+            };
+
+            // Insert all keys
+            for (String key : keys) {
+                engine.put(key, key.getBytes(StandardCharsets.UTF_8));
+            }
+
+            // Scan all keys - they should be in lexicographic order (UTF-16 code unit order)
+            List<Entry> all = engine.scan("\u0000", "\uFFFF");
+            assertEquals(keys.length, all.size(), "all emoji keys present");
+
+            // Verify ordering matches Java's string comparison (UTF-16 code unit order)
+            String[] expectedOrder = keys.clone();
+            Arrays.sort(expectedOrder);
+            for (int i = 0; i < expectedOrder.length; i++) {
+                assertEquals(expectedOrder[i], all.get(i).key(),
+                        "key at position " + i + " should be in lexicographic order");
+            }
+
+            // Test scan with emoji bounds (poo U+1F4A9 comes before rocket U+1F680 in UTF-16)
+            // Scan from poo to rocket+1 (inclusive lower, exclusive upper)
+            List<Entry> pooToRocket = engine.scan("\uD83D\uDCA9", "\uD83D\uDE81");
+            assertEquals(4, pooToRocket.size(), "scan from poo to rocket+1 includes poo, grin, grin-big-eyes, rocket");
+            assertEquals("\uD83D\uDCA9", pooToRocket.get(0).key(), "first key is poo");
+            assertEquals("\uD83D\uDE00", pooToRocket.get(1).key(), "second key is grin");
+            assertEquals("\uD83D\uDE03", pooToRocket.get(2).key(), "third key is grin-big-eyes");
+            assertEquals("\uD83D\uDE80", pooToRocket.get(3).key(), "fourth key is rocket");
+
+            // Test scan with prefix
+            List<Entry> prefixed = engine.scan("user:\uD83D\uDE80:end", "user:\uD83D\uDE80:end\uFFFF");
+            assertEquals(1, prefixed.size(), "exact prefix match works with emoji");
+
+            // Test scan with ASCII + emoji prefix
+            List<Entry> aPrefix = engine.scan("a\uD83D\uDE00", "a\uD83D\uDE04");
+            assertEquals(2, aPrefix.size(), "scan with emoji prefix bounds works");
+
+            // Test mixed ASCII and emoji keys ordering
+            engine.put("aaa", "v".getBytes(StandardCharsets.UTF_8));
+            engine.put("\uD83D\uDE00aaa", "v".getBytes(StandardCharsets.UTF_8));
+            engine.put("aab", "v".getBytes(StandardCharsets.UTF_8));
+
+            List<Entry> mixed = engine.scan("aaa", "aac");
+            // ASCII keys come before emoji keys in UTF-16 ordering
+            assertEquals("aaa", mixed.get(0).key(), "ASCII key before emoji key");
+            assertEquals("aab", mixed.get(1).key(), "ASCII key after emoji prefix");
         } finally {
             deleteRecursively(dir);
         }
