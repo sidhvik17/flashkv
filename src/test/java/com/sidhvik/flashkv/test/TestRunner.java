@@ -17,6 +17,7 @@ public final class TestRunner {
         tests.put("BloomFilterTest", BloomFilterTest::run);
         tests.put("LRUCacheTest", LRUCacheTest::run);
         tests.put("WALTest", WALTest::run);
+        tests.put("BlockCompressionTest", BlockCompressionTest::run);
         tests.put("SSTableTest", SSTableTest::run);
         tests.put("EngineTest", EngineTest::run);
         tests.put("BenchmarkTest", BenchmarkTest::run);
