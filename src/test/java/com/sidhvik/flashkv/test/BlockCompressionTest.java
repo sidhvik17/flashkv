@@ -47,6 +47,8 @@ public final class BlockCompressionTest {
         assertRejected(good, block.length - 1, "block longer than stated");
         assertRejected(good, block.length + 1, "block shorter than stated");
         assertRejected(good, -1, "negative length");
+        // Must fail before allocating, not with OutOfMemoryError.
+        assertRejected(good, Integer.MAX_VALUE, "impossible length");
     }
 
     private static void assertRejected(byte[] compressed, int length, String message) {

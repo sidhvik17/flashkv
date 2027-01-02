@@ -30,8 +30,9 @@ public final class BlockCompression {
 
     /** Inflates a block that must be exactly {@code length} bytes long once inflated. */
     public static byte[] decompress(byte[] compressed, int length) throws IOException {
-        if (length < 0) {
-            throw new IOException("Damaged compressed block: negative length " + length);
+        // Deflate shrinks data at most 1,032 times, so check before allocating.
+        if (length < 0 || length > compressed.length * 1032L) {
+            throw new IOException("Damaged compressed block: impossible length " + length);
         }
         Inflater inflater = new Inflater();
         try {
