@@ -24,6 +24,7 @@ public final class TestRunner {
         tests.put("MurmurHash3Test", MurmurHash3Test::run);
         tests.put("LRUCacheTest", LRUCacheTest::run);
         tests.put("WALTest", WALTest::run);
+        tests.put("BlockCompressionTest", BlockCompressionTest::run);
         tests.put("SSTableTest", SSTableTest::run);
         tests.put("ScanTest", ScanTest::run);
         tests.put("EngineTest", EngineTest::run);
