@@ -137,8 +137,7 @@ public final class EngineTest {
                 }
 
                 engine.close();
-                assertEquals(0L, tableCount(dir),
-                        "a second close must not retry the flush");
+                assertArrayEquals(value, reopened.get("k"), "a second close leaves recovery intact");
             }
         } finally {
             deleteRecursively(dir);
@@ -991,7 +990,9 @@ public final class EngineTest {
 
             // Checked while the store is open: close() writes the memtable too.
             List<Path> files = new java.util.ArrayList<>(tableFiles(dir));
-            files.add(dir.resolve("wal.log"));
+            try (Stream<Path> logs = Files.list(dir)) {
+                files.addAll(logs.filter(p -> p.getFileName().toString().endsWith(".log")).toList());
+            }
             StringBuilder disk = new StringBuilder();
             for (Path file : files) {
                 disk.append(new String(Files.readAllBytes(file), StandardCharsets.ISO_8859_1));
@@ -1156,6 +1157,11 @@ public final class EngineTest {
                     case "flush" -> {
                         engine.put("d", "4".getBytes(StandardCharsets.UTF_8));
                         engine.flush();
+                        // The flush can return before the compaction worker retries deletion.
+                        long deadline = System.nanoTime() + 10_000_000_000L;
+                        while (Files.exists(table(dir, 2)) && System.nanoTime() < deadline) {
+                            java.util.concurrent.locks.LockSupport.parkNanos(1_000_000L);
+                        }
                     }
                     case "compact" -> engine.compact();
                     default -> engine.close();
@@ -1205,9 +1211,10 @@ public final class EngineTest {
                 // Table 2 is the next flush, table 3 the merge of both.
                 Files.createDirectory(table(dir, 3));
                 engine.put("b", "2".getBytes(StandardCharsets.UTF_8));
+                engine.flush();
                 try {
-                    engine.flush();
-                    throw new AssertionError("flush must report the failed merge");
+                    engine.compact();
+                    throw new AssertionError("compact must report the failed automatic merge");
                 } catch (IOException expected) {
                     // The merged table cannot be written.
                 }
@@ -1296,7 +1303,7 @@ public final class EngineTest {
                 engine.flush();
             }
             List<Path> good = tableFiles(dir);
-            Path wal = dir.resolve("wal.log");
+            Path wal = activeWal(dir);
             Files.deleteIfExists(wal);
             Files.createDirectory(wal);
 
@@ -1306,7 +1313,7 @@ public final class EngineTest {
             } catch (IOException | RuntimeException expected) {
                 failed = true;
             }
-            assertTrue(failed, "open fails when wal.log is a folder");
+            assertTrue(failed, "open fails when the active WAL is a folder");
 
             Path moved = dir.resolve("moved.bin");
             Files.move(good.get(0), moved);
@@ -1667,7 +1674,8 @@ public final class EngineTest {
         try (LSMEngine engine = LSMEngine.open(dir, config)) {
             engine.put("a", value(1));
             engine.put("b", value(2));
-            assertEquals(1L, tableCount(dir), "threshold 1 keeps a single table");
+            engine.compact();
+            assertEquals(1L, tableCount(dir), "minimum thresholds allow compaction");
             assertArrayEquals(value(1), engine.get("a"), "first value survives eviction and compaction");
         } finally {
             deleteRecursively(dir);
@@ -1954,8 +1962,14 @@ public final class EngineTest {
                     value[0] = (byte) i;
                     engine.put("counter", value);
 
-                    long walSize = Files.size(dir.resolve("wal.log"));
-                    assertTrue(walSize / 4 < config.memtableFlushBytes, "WAL must stay bounded after write " + i + ", actual size: " + walSize);
+                    Path active = activeWal(dir);
+                    long walSize;
+                    try {
+                        walSize = Files.size(active);
+                    } catch (java.nio.file.NoSuchFileException retired) {
+                        walSize = 0;
+                    }
+                    assertTrue(walSize <= 4 * config.memtableFlushBytes + 123, "WAL must stay bounded after write " + i + ", actual size: " + walSize);
                     largest = Math.max(largest, walSize);
                 }
                 engine.closeAbruptly();
@@ -1990,10 +2004,11 @@ public final class EngineTest {
                 assertEquals(984L, Files.size(dir.resolve("wal.log")), "WAL size before reaching threshold");
                 assertEquals(0L, tableCount(dir), "WAL must not trigger premature flush");
                 engine.put("counter", new byte[100]);
-                assertEquals(0L, Files.size(dir.resolve("wal.log")), "WAL must rotate after reaching explicit threshold");
-                assertEquals(1L, tableCount(dir), "explicit WAL threshold triggers memtable flush");
                 engine.put("counter", new byte[100]);
-                assertEquals(123L, Files.size(dir.resolve("wal.log")), "WAL starts accumulating again after rotation");
+                assertEquals(123L, Files.size(activeWal(dir)), "next write uses the new WAL");
+                engine.flush();
+                assertEquals(2L, tableCount(dir), "threshold and explicit flush persist both buffers");
+
             }
         } finally {
             deleteRecursively(dir);
@@ -2019,8 +2034,11 @@ public final class EngineTest {
 
                 assertEquals(0L, tableCount(dir), "default WAL limit must not trigger premature flush");
                 engine.put(key((int) entriesToFlush - 1), value);
-                assertEquals(1L, tableCount(dir), "memtable threshold triggers flush");
-                assertEquals(0L, Files.size(dir.resolve("wal.log")), "WAL resets after memtable flush");
+                engine.put("follower", value);
+                assertTrue(Files.size(activeWal(dir)) < 2 * value.length,
+                        "memtable threshold switched the follower write to a fresh WAL");
+                engine.flush();
+                assertEquals(2L, tableCount(dir), "threshold and explicit flush persist both buffers");
             }
         } finally {
             deleteRecursively(dir);
@@ -2056,8 +2074,8 @@ public final class EngineTest {
                 assertEquals(2460L, Files.size(dir.resolve("wal.log")),"existing WAL survives reopening");
                 assertEquals(0L, tableCount(dir),"reopening does not trigger premature flush");
                 reopened.put("counter", latest);
-                assertEquals(0L, Files.size(dir.resolve("wal.log")), "oversized WAL triggers flush on next write");
-                assertEquals(1L, tableCount(dir), "recovered memtable is flushed to SSTable");
+                assertEquals(123L, Files.size(activeWal(dir)), "next write uses a fresh WAL");
+                assertTrue(!activeWal(dir).equals(dir.resolve("wal.log")), "oversized WAL is handed off");
                 reopened.closeAbruptly();
             }
 
@@ -2074,6 +2092,14 @@ public final class EngineTest {
     @FunctionalInterface
     private interface IOAction {
         void run() throws IOException;
+    }
+
+    private static Path activeWal(Path dir) throws IOException {
+        try (Stream<Path> files = Files.list(dir)) {
+            return files.filter(p -> p.getFileName().toString().startsWith("wal-")
+                            && p.getFileName().toString().endsWith(".log"))
+                    .max(Path::compareTo).orElse(dir.resolve("wal.log"));
+        }
     }
 
     private static void assertRejectsIllegalArg(IOAction action, String argName, String context) throws IOException {

@@ -1,5 +1,7 @@
 package com.sidhvik.flashkv.test;
 
+import com.sidhvik.flashkv.engine.BackgroundMaintenanceTest;
+
 import java.io.PrintStream;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -30,6 +32,7 @@ public final class TestRunner {
         tests.put("OldStoreTest", OldStoreTest::run);
         tests.put("BenchmarkTest", BenchmarkTest::run);
         tests.put("ConcurrencyTest", ConcurrencyTest::run);
+        tests.put("BackgroundMaintenanceTest", BackgroundMaintenanceTest::run);
         tests.put("FlashKVTest", FlashKVTest::run);
 
         return run(names, out, tests);

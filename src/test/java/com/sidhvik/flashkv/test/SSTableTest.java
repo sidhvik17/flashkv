@@ -144,7 +144,8 @@ public final class SSTableTest {
                     if (close) {
                         assertEOFException(engine::close, "close");
                     } else {
-                        assertEOFException(engine::flush, "flush");
+                        engine.flush();
+                        assertEOFException(engine::compact, "compact reports automatic compaction failure");
                     }
                 }
             } finally {
@@ -194,6 +195,9 @@ public final class SSTableTest {
                 assertEOFException(action, what);
             } else {
                 assertFails(action, what);
+                if (compact) {
+                    assertFails(engine::close, "close reports a terminal compaction failure");
+                }
             }
         }
         try (Stream<Path> stream = Files.list(dir)) {
