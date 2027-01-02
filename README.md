@@ -163,6 +163,10 @@ A value of 0 for `walFlushBytes` uses four times the configured `memtableFlushBy
 
 For large byte counts, use a `long` literal. For example, `4L << 30` gives 4 GiB, while `4 << 30` overflows to zero before assignment.
 
+## Backup
+
+Call `engine.backup(Path.of("backup-folder"))` on an open store, or enter `backup backup-folder` in the REPL. The destination must be empty. This writes one complete table that can be opened as a separate store. Do not copy the files of an open store one by one: compaction can move and delete them during the copy.
+
 ## Design decisions & trade-offs
 
 - **Durability vs. throughput** — enabling `syncOnWrite` adds a disk sync to every write. Group commit could share that cost across several writes.

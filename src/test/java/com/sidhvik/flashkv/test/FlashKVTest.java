@@ -42,6 +42,7 @@ public final class FlashKVTest {
         testDeleteSameKeyTwice();
         testDeleteKeyFromSSTable();
         testValidFlow();
+        testBackupIntoFolderWithSpace();
         testQuotedKeys();
         testPutPreservesValue();
         testTextValuesPrintAsBefore();
@@ -439,6 +440,7 @@ public final class FlashKVTest {
     private static void testInvalidArgsPrintUsage() throws Exception {
         withEngine((engine, out, buffer) -> {
             String[][] cases = {
+                    {"backup", "Usage: backup <folder>"},
                     {"put", "Usage: put <key> <value>"},
                     {"put key", "Usage: put <key> <value>"},
                     {"put   ", "Usage: put <key> <value>"},
@@ -675,6 +677,24 @@ public final class FlashKVTest {
             Asserts.assertTrue(FlashKV.execute(engine, "get alpha", out), "get after del failed");
             Asserts.assertTrue(buffer.toString(StandardCharsets.UTF_8).contains("(nil)"), "expected (nil)");
         });
+    }
+
+    private static void testBackupIntoFolderWithSpace() throws Exception {
+        Path parent = Files.createTempDirectory("flashkv-backup-cli-");
+        Path backup = parent.resolve("backup with spaces");
+        try {
+            withEngine((engine, out, buffer) -> {
+                engine.put("saved", "value".getBytes(StandardCharsets.UTF_8));
+                buffer.reset();
+                Asserts.assertTrue(FlashKV.execute(engine, "backup " + backup, out), "backup keeps REPL running");
+                Asserts.assertEquals("ok" + System.lineSeparator(), buffer.toString(StandardCharsets.UTF_8), "backup command reports ok");
+                try (LSMEngine copy = LSMEngine.open(backup)) {
+                    Asserts.assertArrayEquals("value".getBytes(StandardCharsets.UTF_8), copy.get("saved"), "CLI backup opens");
+                }
+            });
+        } finally {
+            deleteRecursively(parent);
+        }
     }
 
     @FunctionalInterface
