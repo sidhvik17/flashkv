@@ -25,6 +25,30 @@ public final class ScanTest {
         compareAgainstTreeMap(2, true);
         compareAgainstTreeMap(3, true);
         reversedRangeIsEmpty();
+        prefixAcrossTables();
+    }
+
+    private static void prefixAcrossTables() throws IOException {
+        Path dir = Files.createTempDirectory("flashkv-prefix");
+        try (LSMEngine engine = LSMEngine.open(dir)) {
+            String key = "a\uffff";
+            for (String k : List.of("a", key, key + "x", "b", "\uffffz")) {
+                engine.put(k, new byte[] {1});
+            }
+            engine.flush();
+            engine.delete(key + "x");
+            engine.put(key + "z", new byte[] {2});
+            engine.flush();
+            engine.put(key, new byte[] {3});
+            var entries = engine.scanPrefix(key);
+            assertEquals(List.of(key, key + "z"), entries.stream().map(Entry::key).toList(), "prefix order");
+            assertEquals(3, (int) entries.get(0).value()[0], "newest value");
+            assertEquals(5, engine.scanPrefix("").size(), "all live entries");
+            assertEquals(1, engine.scanPrefix("\uffff").size(), "maximum character");
+            assertTrue(engine.scanPrefix("absent").isEmpty(), "no match");
+        } finally {
+            deleteRecursively(dir);
+        }
     }
 
     private static void compareAgainstTreeMap(int tables, boolean keepMemtableEntries) throws IOException {

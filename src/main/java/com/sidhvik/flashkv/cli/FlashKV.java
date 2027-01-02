@@ -29,6 +29,7 @@ public final class FlashKV {
               put <key> <value>  - Store a value
               get <key>          - Retrieve a value
               del <key>          - Delete a key
+              prefix <p>         - List keys starting with p
               scan <from> <to>   - Scan a key range
               stats              - Show database statistics
               flush              - Flush memtable
@@ -212,11 +213,15 @@ public final class FlashKV {
                     out.println("Usage: scan <from> <to>");
                     break;
                 }
-                List<Entry> entries = engine.scan(from.key(), to.key());
-                for (Entry entry : entries) {
-                    out.println(entry.key() + " = " + formatValue(entry.value()));
+                printEntries(engine.scan(from.key(), to.key()), out);
+            }
+            case "prefix" -> {
+                ParsedKey parsed = parseKey(parts.length < 2 ? "" : parts[1]);
+                if (parsed == null || !parsed.rest().isEmpty()) {
+                    out.println("Usage: prefix <p>");
+                    break;
                 }
-                out.println("(" + entries.size() + " entries)");
+                printEntries(engine.scanPrefix(parsed.key()), out);
             }
             case "stats" -> out.println(engine.stats());
             case "flush" -> {
@@ -237,4 +242,11 @@ public final class FlashKV {
         return true;
     }
 
+
+    private static void printEntries(List<Entry> entries, PrintStream out) {
+        for (Entry entry : entries) {
+            out.println(entry.key() + " = " + formatValue(entry.value()));
+        }
+        out.println("(" + entries.size() + " entries)");
+    }
 }

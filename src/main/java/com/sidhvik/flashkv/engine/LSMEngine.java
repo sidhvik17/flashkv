@@ -227,6 +227,18 @@ public final class LSMEngine implements KVStore {
         requireOpen();
         requireValidKey(from, "from");
         requireValidKey(to, "to");
+        return scanRange(from, to, null);
+    }
+
+    @Override
+    public synchronized List<Entry> scanPrefix(String prefix) throws IOException {
+        requireOpen();
+        requireValidKey(prefix, "prefix");
+        // Matching keys are contiguous. No artificial upper bound is needed.
+        return scanRange(prefix, null, prefix);
+    }
+
+    private List<Entry> scanRange(String from, String to, String prefix) throws IOException {
         List<MergedIterator.Source> sources = new ArrayList<>();
         List<Entry> results = new ArrayList<>();
         // Opening an iterator or the merge can fail after other tables are already open.
@@ -240,6 +252,9 @@ public final class LSMEngine implements KVStore {
             MergedIterator merged = new MergedIterator(sources, true);
             while (merged.hasNext()) {
                 Entry entry = merged.next();
+                if (prefix != null && !entry.key().startsWith(prefix)) {
+                    break;
+                }
                 results.add(copyEntry(entry));
             }
         } finally {
