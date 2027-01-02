@@ -65,7 +65,6 @@ public final class BenchmarkTest {
         }
     }
 
-
     private static void oneOperationRunsMissPhaseAndCleansUp()
             throws IOException, InterruptedException {
         Set<String> tempDirs = benchmarkTempDirectories();
