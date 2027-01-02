@@ -1,6 +1,7 @@
 package com.sidhvik.flashkv.cli;
 
 import com.sidhvik.flashkv.core.Entry;
+import com.sidhvik.flashkv.core.EntryIterator;
 import com.sidhvik.flashkv.engine.LSMEngine;
 
 import java.io.IOException;
@@ -12,7 +13,6 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.HexFormat;
-import java.util.List;
 import java.util.Locale;
 import java.util.Scanner;
 
@@ -212,11 +212,15 @@ public final class FlashKV {
                     out.println("Usage: scan <from> <to>");
                     break;
                 }
-                List<Entry> entries = engine.scan(from.key(), to.key());
-                for (Entry entry : entries) {
-                    out.println(entry.key() + " = " + formatValue(entry.value()));
+                long count = 0;
+                try (EntryIterator entries = engine.iterator(from.key(), to.key())) {
+                    while (entries.hasNext()) {
+                        Entry entry = entries.next();
+                        out.println(entry.key() + " = " + formatValue(entry.value()));
+                        count++;
+                    }
                 }
-                out.println("(" + entries.size() + " entries)");
+                out.println("(" + count + " entries)");
             }
             case "stats" -> out.println(engine.stats());
             case "flush" -> {

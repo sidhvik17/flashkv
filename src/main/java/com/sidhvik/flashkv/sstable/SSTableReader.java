@@ -1,6 +1,7 @@
 package com.sidhvik.flashkv.sstable;
 
 import com.sidhvik.flashkv.core.Entry;
+import com.sidhvik.flashkv.core.EntryIterator;
 import com.sidhvik.flashkv.core.SearchResult;
 import com.sidhvik.flashkv.filter.BloomFilter;
 
@@ -8,13 +9,12 @@ import java.io.BufferedInputStream;
 import java.io.ByteArrayInputStream;
 import java.io.Closeable;
 import java.io.DataInputStream;
-import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.Iterator;
 import java.util.NoSuchElementException;
 
 /**
@@ -198,10 +198,12 @@ public final class SSTableReader implements Closeable {
     }
 
     /**
-     * Streaming iterator over the data block with its own file handle, so it
-     * never disturbs the shared random-access handle used by point lookups.
+     * Streaming iterator over the data block with its own file handle opened via
+     * {@link Files#newInputStream(Path)}, so it never disturbs the shared
+     * random-access handle used by point lookups and allows compaction to delete
+     * superseded SSTable files while open (including on Windows).
      */
-    public static final class DataIterator implements Iterator<Entry>, Closeable {
+    public static final class DataIterator implements EntryIterator {
         private final DataInputStream in;
         private final long dataEnd;
         private final String toInclusive;
@@ -218,7 +220,7 @@ public final class SSTableReader implements Closeable {
                              long startOffset) throws IOException {
             this.dataEnd = dataEnd;
             this.toInclusive = toInclusive;
-            this.in = new DataInputStream(new BufferedInputStream(new FileInputStream(path.toFile())));
+            this.in = new DataInputStream(new BufferedInputStream(Files.newInputStream(path)));
             try {
                 in.skipNBytes(startOffset);
                 this.position = startOffset;

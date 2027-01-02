@@ -41,6 +41,9 @@ public final class ConcurrencyTest {
         assertBlocks("scan",
                 engine -> engine.scan("a", "z"));
 
+        assertBlocks("iterator",
+                engine -> engine.iterator("a", "z").close());
+
         assertBlocks("flush", LSMEngine::flush);
 
         assertBlocks("compact", LSMEngine::compact);

@@ -4,6 +4,7 @@ import com.sidhvik.flashkv.cache.LRUCache;
 import com.sidhvik.flashkv.compaction.Compactor;
 import com.sidhvik.flashkv.compaction.MergedIterator;
 import com.sidhvik.flashkv.core.Entry;
+import com.sidhvik.flashkv.core.EntryIterator;
 import com.sidhvik.flashkv.core.KVStore;
 import com.sidhvik.flashkv.core.SearchResult;
 import com.sidhvik.flashkv.memtable.SkipListMemtable;
@@ -20,6 +21,7 @@ import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.function.UnaryOperator;
@@ -224,28 +226,46 @@ public final class LSMEngine implements KVStore {
 
     @Override
     public synchronized List<Entry> scan(String from, String to) throws IOException {
+        List<Entry> results = new ArrayList<>();
+        try (EntryIterator it = iterator(from, to)) {
+            while (it.hasNext()) {
+                results.add(it.next());
+            }
+        }
+        return results;
+    }
+
+    @Override
+    public synchronized EntryIterator iterator(String from, String to) throws IOException {
         requireOpen();
         requireValidKey(from, "from");
         requireValidKey(to, "to");
-        List<MergedIterator.Source> sources = new ArrayList<>();
-        List<Entry> results = new ArrayList<>();
-        // Opening an iterator or the merge can fail after other tables are already open.
+        // Snapshot the memtable range so later writes, deletes, or flushes
+        // cannot change what an open iterator sees.
+        List<Entry> memtableSnapshot = new ArrayList<>();
+        Iterator<Entry> memtableEntries = memtable.rangeIterator(from, to);
+        while (memtableEntries.hasNext()) {
+            memtableSnapshot.add(copyEntry(memtableEntries.next()));
+        }
+
+        List<MergedIterator.Source> sources = new ArrayList<>(1 + sstables.size());
+        sources.add(new MergedIterator.Source(memtableSnapshot.iterator(), Long.MAX_VALUE));
         try {
-            sources.add(new MergedIterator.Source(
-                    memtable.rangeIterator(from, to), Long.MAX_VALUE));
             for (SSTableReader table : sstables) {
                 sources.add(new MergedIterator.Source(
                         table.rangeIterator(from, to), table.sequence()));
             }
-            MergedIterator merged = new MergedIterator(sources, true);
-            while (merged.hasNext()) {
-                Entry entry = merged.next();
-                results.add(copyEntry(entry));
+            return new MergedIterator(sources, true);
+        } catch (Throwable e) {
+            try {
+                MergedIterator.closeSources(sources);
+            } catch (Throwable closeFailure) {
+                if (closeFailure != e) {
+                    e.addSuppressed(closeFailure);
+                }
             }
-        } finally {
-            MergedIterator.closeSources(sources);
+            throw e;
         }
-        return results;
     }
 
     /** Force the memtable to disk regardless of size. */

@@ -1,6 +1,7 @@
 package com.sidhvik.flashkv.compaction;
 
 import com.sidhvik.flashkv.core.Entry;
+import com.sidhvik.flashkv.core.EntryIterator;
 
 import java.io.Closeable;
 import java.io.IOException;
@@ -25,7 +26,7 @@ import java.util.PriorityQueue;
  * With dropTombstones enabled (compaction into a full merge, or user-facing
  * scans), deleted keys vanish from the output entirely.
  */
-public final class MergedIterator implements Iterator<Entry>, Closeable {
+public final class MergedIterator implements EntryIterator {
 
     /** One sorted input stream plus its recency (higher = newer data). */
     public record Source(Iterator<Entry> iterator, long recency) {
