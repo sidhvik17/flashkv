@@ -134,6 +134,8 @@ exit
 bye
 ```
 
+On Windows, run `chcp 65001` before starting the REPL to type or display characters that are not in the active code page, such as Hindi.
+
 Maven users: `mvn package` runs the same `TestRunner` in its own JVM during the `test` phase (via `exec-maven-plugin`). If a test fails, the build fails and no jar is produced. When the tests pass, it produces a runnable jar. The plugin is a build-time dependency only; FlashKV has no runtime dependency.
 
 ## WAL sync benchmark

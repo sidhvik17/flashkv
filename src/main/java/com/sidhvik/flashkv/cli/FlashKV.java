@@ -3,11 +3,13 @@ package com.sidhvik.flashkv.cli;
 import com.sidhvik.flashkv.core.Entry;
 import com.sidhvik.flashkv.engine.LSMEngine;
 
+import java.io.Console;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.PrintStream;
 import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
+import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -42,13 +44,29 @@ public final class FlashKV {
     private static final int MAX_HEX_BYTES = 64;
 
     public static void main(String[] args) throws Exception {
-        int exitCode = run(args, System.in, System.out, System.err);
+        int exitCode = run(args, System.in, System.out, System.err, inputCharset());
         if (exitCode != 0) {
             System.exit(exitCode);
         }
     }
 
+    private static Charset inputCharset() {
+        if (System.getProperty("os.name", "").startsWith("Windows")) {
+            Console console = System.console();
+            if (console != null) {
+                return console.charset();
+            }
+            return StandardCharsets.UTF_8;
+        }
+        return Charset.defaultCharset();
+    }
+
     public static int run(String[] args, InputStream in, PrintStream out, PrintStream err) throws Exception {
+        return run(args, in, out, err, StandardCharsets.UTF_8);
+    }
+
+    public static int run(String[] args, InputStream in, PrintStream out, PrintStream err, Charset inputCharset)
+            throws Exception {
         if (args.length > 1) {
             err.print(USAGE_MESSAGE);
             return 1;
@@ -87,7 +105,7 @@ public final class FlashKV {
 
             out.println("Type 'help' to see available commands.");
 
-            Scanner scanner = new Scanner(in);
+            Scanner scanner = new Scanner(in, inputCharset);
             while (scanner.hasNextLine()) {
                 String line = scanner.nextLine().trim();
                 if (line.isEmpty()) {
