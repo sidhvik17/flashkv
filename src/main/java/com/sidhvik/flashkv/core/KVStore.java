@@ -67,4 +67,9 @@ public interface KVStore extends Closeable {
      *                                  or contains an unpaired surrogate
      */
     List<Entry> scan(String from, String to) throws IOException;
+    
+    /**
+     * Number of keys that {@link #get} can find.
+     */
+    long count() throws IOException;
 }

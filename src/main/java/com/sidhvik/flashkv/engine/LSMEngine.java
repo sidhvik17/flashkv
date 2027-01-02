@@ -248,6 +248,28 @@ public final class LSMEngine implements KVStore {
         return results;
     }
 
+    @Override
+    public synchronized long count() throws IOException {
+        requireOpen();
+        List<MergedIterator.Source> sources = new ArrayList<>();
+        long count = 0;
+        // Opening an iterator or the merge can fail after other tables are already open.
+        try {
+            sources.add(new MergedIterator.Source(memtable.iterator(), Long.MAX_VALUE));
+            for (SSTableReader table : sstables) {
+                sources.add(new MergedIterator.Source(table.iterator(), table.sequence()));
+            }
+            MergedIterator merged = new MergedIterator(sources, true);
+            while (merged.hasNext()) {
+                merged.next();
+                count++;
+            }
+        } finally {
+            MergedIterator.closeSources(sources);
+        }
+        return count;
+    }
+
     /** Force the memtable to disk regardless of size. */
     public synchronized void flush() throws IOException {
         requireOpen();

@@ -61,6 +61,7 @@ public final class EngineTest {
         compactAndCrashWritesTheMemtableFirst();
         compactingCleanSingleTableLeavesItAlone();
         scanMergesAllLayers();
+        countFindsEveryLiveKeyOnce();
         directoryLockRejectsSecondEngine();
         failedCloseReleasesLockAndRecoversData();
         openRejectsInvalidConfigBeforeCreatingDirectory();
@@ -1458,6 +1459,46 @@ public final class EngineTest {
                     assertTrue(previous.compareTo(entry.key()) < 0, "scan sorted");
                 }
                 previous = entry.key();
+            }
+        } finally {
+            deleteRecursively(dir);
+        }
+    }
+
+    private static void countFindsEveryLiveKeyOnce() throws IOException {
+        Path dir = tempDir();
+        try (LSMEngine engine = LSMEngine.open(dir)) {
+            assertEquals(0L, engine.count(), "empty store");
+
+            engine.put("a", value(1));
+            engine.put("b", value(2));
+            engine.put("c", value(3));
+            engine.put("d", value(4));
+            engine.flush();
+            engine.put("a", value(5));
+            engine.delete("b");
+            engine.flush();
+
+            engine.put("c", value(6));
+            engine.delete("d");
+            engine.put("empty-value", new byte[0]);
+            engine.put("", value(7));
+            engine.put("\uFFFF".repeat(10_000), value(8));
+
+            String before = engine.stats();
+            // a, c, empty-value, the empty key and the long key
+            assertEquals(5L, engine.count(), "count across memtable and tables");
+            assertEquals(before, engine.stats(), "count changes nothing");
+
+            engine.compact();
+            assertEquals(5L, engine.count(), "count after compaction");
+
+            engine.close();
+            try {
+                engine.count();
+                throw new AssertionError("count on a closed store succeeded");
+            } catch (IllegalStateException expected) {
+                // The store is closed.
             }
         } finally {
             deleteRecursively(dir);

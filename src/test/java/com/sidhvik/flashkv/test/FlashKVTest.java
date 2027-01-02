@@ -35,6 +35,7 @@ public final class FlashKVTest {
         testInvalidPutDoesNotMutateDb();
         testInvalidDelDoesNotDeleteExisting();
         testHelpListsCommands();
+        testCount();
         testUnknownCommandSuggestsHelp();
         testExitAndQuit();
         testDeleteMissingKeyDoesNotMutateDb();
@@ -512,6 +513,32 @@ public final class FlashKVTest {
                     output.contains("double quotes"),
                     "missing quoted-key instructions"
             );
+        });
+    }
+
+    private static void testCount() throws Exception {
+        withEngine((engine, out, buffer) -> {
+            String[] commands = {
+                    "put ann 1", "put bob 2", "flush",
+                    "put ann 3", "del bob", "flush",
+                    "put ann 4"
+            };
+            for (String command : commands) {
+                FlashKV.execute(engine, command, out);
+            }
+
+            buffer.reset();
+            FlashKV.execute(engine, "count", out);
+            Asserts.assertEquals(
+                    "1" + System.lineSeparator(),
+                    buffer.toString(StandardCharsets.UTF_8),
+                    "count should print the number of keys");
+
+            buffer.reset();
+            FlashKV.execute(engine, "help", out);
+            Asserts.assertTrue(
+                    buffer.toString(StandardCharsets.UTF_8).contains("Count the keys"),
+                    "help should list count");
         });
     }
 

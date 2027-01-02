@@ -31,6 +31,7 @@ public final class FlashKV {
               del <key>          - Delete a key
               scan <from> <to>   - Scan a key range
               stats              - Show database statistics
+              count              - Count the keys
               flush              - Flush memtable
               compact            - Compact storage
               help               - Show available commands
@@ -219,6 +220,7 @@ public final class FlashKV {
                 out.println("(" + entries.size() + " entries)");
             }
             case "stats" -> out.println(engine.stats());
+            case "count" -> out.println(engine.count());
             case "flush" -> {
                 engine.flush();
                 out.println("ok");
