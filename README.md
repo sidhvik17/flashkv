@@ -35,15 +35,15 @@ Every write the engine ever performs is sequential. That is why Cassandra can in
  put(k,v) ──► ① Write-Ahead Log (CRC32 records)       get(k) ──► ① LRU cache ── hit? return
                      │  (crash recovery)                            │ miss
                      ▼                                              ▼
-              ② Skip-list memtable  ◄───────────────────── ② memtable lookup
+              ② Skip-list memtable  ◄───────────────────── ② active, then pending memtable
                      │  (sorted, O(log n))                          │ miss
                      │ memtable or WAL full?                        ▼
                      ▼                                     ③ SSTables, newest → oldest:
-              ③ flush: immutable SSTable                        bloom filter  ── "definitely absent"? skip file
+              ③ background flush: immutable SSTable             bloom filter  ── "definitely absent"? skip file
                  [data | sparse index | bloom | footer]          sparse index ── binary search
                      │ ≥ 4 tables?                               block scan   ── ≤ 16 entries
                      ▼
-              ④ compaction: k-way heap merge
+              ④ background compaction: k-way heap merge
                  (newest wins, tombstones dropped)
 ```
 
@@ -60,7 +60,7 @@ Every write the engine ever performs is sequential. That is why Cassandra can in
 | Compaction & scans | **K-way merge with min-heap** | O(N log k) | Merges k sorted runs; recency ordering makes newest version win and lets tombstones shadow older data |
 | Read cache | **Hand-rolled LRU** (HashMap + intrusive doubly linked list, sentinels) | O(1) get/put/evict | Hot keys never touch the memtable or disk |
 | Durability | **Write-ahead log** with CRC32-framed records | O(1) append | Crash mid-write? Replay restores every record before the torn one and stops there |
-| Range scans | **Merge iterators** across all layers | O(result · log k) | One sorted, deduplicated view over memtable + every SSTable |
+| Range scans | **Merge iterators** across all layers | O(result · log k) | One sorted, deduplicated view over both memtables and every SSTable |
 
 ## Crash safety
 
@@ -154,12 +154,12 @@ Write results on a Linux VM (ext4, OpenJDK 21, 100-byte values). Each column sho
 | Setting | Default | Unit | Larger values or enabled | Smaller values or disabled |
 |---|---:|---|---|---|
 | `memtableFlushBytes` | 1,048,576 (1 MiB) | bytes | Buffer more data in memory and flush less often | Use less memory and flush more often |
-| `compactionThreshold` | 4 | SSTables | Merge less often, leaving more tables for reads to check | Merge more often. At 1, every flush compacts the store to at most one table |
+| `compactionThreshold` | 4 | SSTables | Merge less often, leaving more tables for reads to check | Merge more often. At 1, each flush makes the store eligible for compaction |
 | `cacheMaxBytes` | 4,194,304 (4 MiB) | bytes | Keep more data in memory and reduce cache misses | Use less memory and evict entries sooner |
 | `walFlushBytes` | 0 (uses 4 × `memtableFlushBytes`) | bytes | Allow a larger WAL before flushing | Trigger earlier flushes, limiting WAL growth and recovery work |
 | `syncOnWrite` | `false` | boolean | Sync the WAL to disk on each put and delete | Flush to the OS only |
 
-A value of 0 for `walFlushBytes` uses four times the configured `memtableFlushBytes` as the WAL flush threshold. After each write, a flush occurs when either threshold is reached.
+A value of 0 for `walFlushBytes` uses four times the configured `memtableFlushBytes` as the WAL flush threshold. When either threshold is reached, the full memtable and its WAL are handed to a flush worker as soon as the previous flush is done. Writes wait for space if the active memtable fills during a flush.
 
 For large byte counts, use a `long` literal. For example, `4L << 30` gives 4 GiB, while `4 << 30` overflows to zero before assignment.
 
@@ -167,13 +167,13 @@ For large byte counts, use a `long` literal. For example, `4L << 30` gives 4 GiB
 
 - **Durability vs. throughput** — enabling `syncOnWrite` adds a disk sync to every write. Group commit could share that cost across several writes.
 - **Size-tiered, full compaction** — merging *all* tables at once is when dropping tombstones is provably safe (no older layer can resurrect a deleted key). Leveled compaction (RocksDB-style) trades this simplicity for lower space amplification.
-- **Coarse-grained locking** — one lock on the engine. Correct and simple; the production path is sharded memtables + immutable-memtable handoff + background compaction threads.
+- **Background maintenance** — reads check the active and pending memtables before SSTables. Separate workers flush and compact concurrently. Both publish under the engine lock, with newer flushes taking precedence over a concurrent merge.
+- **WAL recovery** — an old store with a single `wal.log` still opens. During handoff, FlashKV can have two WALs and recovers them in generation order. The WAL record format is unchanged. Older binaries only replay `wal.log`, so close the store cleanly before downgrading.
 - **Sparse index granularity** — start a new block after 16 entries or once the block reaches 4 KiB, whichever comes first. A record stays whole, so it may push its block past 4 KiB. Large values use more index entries to reduce read amplification. Old tables remain readable.
 
 ## Roadmap
 
 - Group-commit WAL batching (amortize the flush)
-- Background compaction thread + immutable memtable handoff
 - Leveled compaction with overlapping-range selection
 - Snapshots / MVCC via sequence-number versioning
 - Block compression (LZ4) and block-level CRC

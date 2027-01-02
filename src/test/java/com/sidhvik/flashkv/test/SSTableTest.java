@@ -143,6 +143,7 @@ public final class SSTableTest {
         try (LSMEngine engine = LSMEngine.open(dir)) {
             if (compact) {
                 assertFails(engine::compact, "compact");
+                assertFails(engine::close, "close reports the compaction worker failure");
             } else {
                 assertFails(() -> engine.scan("a", "c"), "scan");
             }
