@@ -4,7 +4,9 @@ import com.sidhvik.flashkv.core.Entry;
 import com.sidhvik.flashkv.engine.LSMEngine;
 import com.sidhvik.flashkv.sstable.SSTableWriter;
 
+import java.io.FileInputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.SyncFailedException;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
@@ -60,6 +62,8 @@ public final class EngineTest {
         scanRejectsNullBounds();
         crashDuringCompactionCleanupKeepsDeletedKeysDeleted();
         crashWhileRemovingAnEmptyCompactionKeepsEverythingDeleted();
+        tableInUseDoesNotBringDeletedKeysBack();
+        failedMergeKeepsTheOldTables();
         strayFileWithATableLikeNameIsIgnored();
         failedOpenReleasesTheLockAndEveryTable();
         failedOpenAfterTheTablesLoadReleasesEverything();
@@ -887,6 +891,112 @@ public final class EngineTest {
                 deleteRecursively(dir);
             }
         }
+    }
+
+    /** Windows cannot delete a file while it is being read (#123). */
+    private static void tableInUseDoesNotBringDeletedKeysBack() throws IOException {
+        if (!System.getProperty("os.name", "").startsWith("Windows")) {
+            return;
+        }
+        for (boolean abrupt : new boolean[] {false, true}) {
+            Path dir = tempDir();
+            try {
+                LSMEngine engine = openWithTwoTables(dir);
+                try (InputStream other = new FileInputStream(table(dir, 1).toFile())) {
+                    deleteAAndBWhileTableIsInUse(engine);
+                    if (abrupt) {
+                        engine.closeAbruptly();
+                    } else {
+                        engine.close();
+                    }
+                    try (LSMEngine reopened = LSMEngine.open(dir)) {
+                        assertNull(reopened.get("a"), "a stays deleted, abrupt=" + abrupt);
+                        assertNull(reopened.get("b"), "b stays deleted, abrupt=" + abrupt);
+                    }
+                }
+            } finally {
+                deleteRecursively(dir);
+            }
+        }
+        for (String retry : new String[] {"flush", "compact", "close"}) {
+            Path dir = tempDir();
+            try (LSMEngine engine = openWithTwoTables(dir)) {
+                try (InputStream other = new FileInputStream(table(dir, 1).toFile())) {
+                    deleteAAndBWhileTableIsInUse(engine);
+                }
+                switch (retry) {
+                    case "flush" -> {
+                        engine.put("d", "4".getBytes(StandardCharsets.UTF_8));
+                        engine.flush();
+                    }
+                    case "compact" -> engine.compact();
+                    default -> engine.close();
+                }
+                assertTrue(!Files.exists(table(dir, 1)), "table 1 is gone after " + retry);
+                assertTrue(!Files.exists(table(dir, 2)), "table 2 is gone after " + retry);
+            } finally {
+                deleteRecursively(dir);
+            }
+        }
+    }
+
+    /** A store holding one table with a, b and c, which merges as soon as there are two. */
+    private static LSMEngine openWithTwoTables(Path dir) throws IOException {
+        LSMEngine.Config config = new LSMEngine.Config();
+        config.compactionThreshold = 2;
+        LSMEngine engine = LSMEngine.open(dir, config);
+        engine.put("a", "1".getBytes(StandardCharsets.UTF_8));
+        engine.put("b", "2".getBytes(StandardCharsets.UTF_8));
+        engine.put("c", "3".getBytes(StandardCharsets.UTF_8));
+        engine.flush();
+        return engine;
+    }
+
+    private static void deleteAAndBWhileTableIsInUse(LSMEngine engine) throws IOException {
+        for (String key : new String[] {"a", "b"}) {
+            engine.delete(key);
+            engine.flush();
+            try {
+                engine.compact();
+                throw new AssertionError("compact must report the file it cannot delete");
+            } catch (IOException expected) {
+                // Table 1 is still in use.
+            }
+            assertNull(engine.get(key), key + " stays deleted");
+        }
+    }
+
+    private static void failedMergeKeepsTheOldTables() throws IOException {
+        Path dir = tempDir();
+        try {
+            LSMEngine.Config config = new LSMEngine.Config();
+            config.compactionThreshold = 2;
+            try (LSMEngine engine = LSMEngine.open(dir, config)) {
+                engine.put("a", "1".getBytes(StandardCharsets.UTF_8));
+                engine.flush();
+                // Table 2 is the next flush, table 3 the merge of both.
+                Files.createDirectory(table(dir, 3));
+                engine.put("b", "2".getBytes(StandardCharsets.UTF_8));
+                try {
+                    engine.flush();
+                    throw new AssertionError("flush must report the failed merge");
+                } catch (IOException expected) {
+                    // The merged table cannot be written.
+                }
+                Files.delete(table(dir, 3));
+                engine.compact();
+            }
+            try (LSMEngine reopened = LSMEngine.open(dir, config)) {
+                assertArrayEquals("1".getBytes(StandardCharsets.UTF_8), reopened.get("a"), "a is kept");
+                assertArrayEquals("2".getBytes(StandardCharsets.UTF_8), reopened.get("b"), "b is kept");
+            }
+        } finally {
+            deleteRecursively(dir);
+        }
+    }
+
+    private static Path table(Path dir, long sequence) {
+        return dir.resolve(String.format(Locale.ROOT, "sstable-%016d.db", sequence));
     }
 
     private static void strayFileWithATableLikeNameIsIgnored() throws IOException {

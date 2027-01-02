@@ -18,8 +18,10 @@ import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.Deque;
 import java.util.List;
 import java.util.Locale;
 
@@ -94,6 +96,8 @@ public final class LSMEngine implements KVStore {
     private final LRUCache<String, byte[]> cache;
     /** Newest table first — read order and shadowing order. */
     private final List<SSTableReader> sstables = new ArrayList<>();
+    /** Merged table files that still have to be deleted, oldest first. */
+    private final Deque<Path> pendingDeletes = new ArrayDeque<>();
     private SkipListMemtable memtable = new SkipListMemtable();
     private WriteAheadLog wal;
     private FileChannel lockChannel;
@@ -240,12 +244,19 @@ public final class LSMEngine implements KVStore {
     /**
      * Force a full compaction regardless of table count. The memtable is flushed to an
      * SSTable first, so unflushed deletes and overwrites are compacted too.
+     *
+     * @throws IOException also when an old table file still cannot be deleted, because
+     *         its old values are then still on disk
      */
     public synchronized void compact() throws IOException {
         requireOpen();
         flushMemtable();
         if (needsCompaction()) {
             compactAll(Integer.MAX_VALUE);
+        }
+        IOException stillThere = deletePending(Integer.MAX_VALUE);
+        if (stillThere != null) {
+            throw stillThere;
         }
     }
 
@@ -277,6 +288,8 @@ public final class LSMEngine implements KVStore {
         } catch (Throwable e) {
             failure = e;
         }
+        // A file that is still in use does not make close fail.
+        deletePending(Integer.MAX_VALUE);
 
         failure = closeResource(wal, failure);
         for (SSTableReader table : sstables) {
@@ -475,9 +488,13 @@ public final class LSMEngine implements KVStore {
      * part-way through leaves only the newest of them: a table that still holds an old
      * value always comes with every newer table, including the one whose tombstone hides
      * that value. {@code maxDeletes} below the number of files stops the cleanup there,
-     * for {@link #compactAndCrash(int)}.
+     * for {@link #compactAndCrash(int)}. Nothing is merged while an earlier old file is
+     * left, because the merge could drop a tombstone that still hides a value in that file.
      */
     private void compactAll(int maxDeletes) throws IOException {
+        if (deletePending(Integer.MAX_VALUE) != null) {
+            return;
+        }
         long sequence = nextSequence++;
         Path outputFile = sstablePath(sequence);
         Compactor.compact(sstables, outputFile);
@@ -492,17 +509,33 @@ public final class LSMEngine implements KVStore {
             // Every key was deleted: an empty table would only cost a file and a lookup.
             old.add(compacted);
         }
+        // Listed before closing, so that a failed close cannot make the store forget a file.
+        for (SSTableReader table : old) {
+            pendingDeletes.addLast(table.path());
+        }
         // Close before delete — Windows refuses to delete open files.
         for (SSTableReader table : old) {
             table.close();
         }
-        int deleted = 0;
-        for (SSTableReader table : old) {
-            if (deleted++ == maxDeletes) {
-                return;
+        deletePending(maxDeletes);
+    }
+
+    /**
+     * Deletes up to {@code maxDeletes} listed files, oldest first, and stops at the first
+     * one that cannot be deleted.
+     *
+     * @return why that file could not be deleted, or null
+     */
+    private IOException deletePending(int maxDeletes) {
+        for (int i = 0; i < maxDeletes && !pendingDeletes.isEmpty(); i++) {
+            try {
+                Files.deleteIfExists(pendingDeletes.peekFirst());
+            } catch (IOException e) {
+                return e;
             }
-            Files.deleteIfExists(table.path());
+            pendingDeletes.removeFirst();
         }
+        return null;
     }
 
     /**
