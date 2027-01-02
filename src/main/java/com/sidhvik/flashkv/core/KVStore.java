@@ -17,8 +17,12 @@ public interface KVStore extends Closeable {
     /**
      * Insert or overwrite a key.
      *
+     * <p>The UTF-8 encoded key and value may have at most
+     * 67,108,856 bytes together.
+     *
      * @throws IllegalArgumentException if {@code key} or {@code value} is null,
-     *                                  or if {@code key} contains an unpaired surrogate
+     *                                  if {@code key} contains an unpaired surrogate,
+     *                                  or if the combined size exceeds the limit
      */
     void put(String key, byte[] value) throws IOException;
 
@@ -53,8 +57,11 @@ public interface KVStore extends Closeable {
     /**
      * Delete a key (writes a tombstone).
      *
-     * @throws IllegalArgumentException if {@code key} is null
-     *                                  or contains an unpaired surrogate
+     * <p>The UTF-8 encoded key may have at most 67,108,856 bytes.
+     *
+     * @throws IllegalArgumentException if {@code key} is null,
+     *                                  contains an unpaired surrogate,
+     *                                  or exceeds the size limit
      */
     void delete(String key) throws IOException;
 

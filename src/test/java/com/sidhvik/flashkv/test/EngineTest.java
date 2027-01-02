@@ -32,6 +32,7 @@ public final class EngineTest {
 
     public static void run() throws Exception {
         basicPutGetDelete();
+        oversizedMutationsLeaveStoreUnchanged();
         updateCountsFromSeveralThreads();
         putFromAnotherThreadWaitsForUpdate();
         updateGetsNullForAMissingKey();
@@ -177,6 +178,45 @@ public final class EngineTest {
             engine.delete(key(6));
             assertNull(engine.get(key(6)), "deleted key gone");
             assertNull(engine.get("never-written"), "absent key null");
+        } finally {
+            deleteRecursively(dir);
+        }
+    }
+
+    private static void oversizedMutationsLeaveStoreUnchanged() throws IOException {
+        Path dir = tempDir();
+        int limit = 64 * 1024 * 1024 - 2 * Integer.BYTES;
+        byte[] original = value(1);
+
+        try {
+            try (LSMEngine engine = LSMEngine.open(dir)) {
+                engine.put("a", original);
+                String before = engine.stats();
+
+                try {
+                    engine.put("a", new byte[limit]);
+                    throw new AssertionError("accepted an oversized value");
+                } catch (IllegalArgumentException e) {
+                    assertTrue(e.getMessage().contains("67108857"), "error names the combined size");
+                }
+
+                assertEquals(before, engine.stats(), "rejected put changes store stats");
+
+                try {
+                    engine.delete("x".repeat(limit + 1));
+                    throw new AssertionError("accepted an oversized delete key");
+                } catch (IllegalArgumentException e) {
+                    assertTrue(e.getMessage().contains("67108857"), "error names the key size");
+                }
+
+                assertEquals(before, engine.stats(), "rejected delete changes store stats");
+                assertArrayEquals(original, engine.get("a"), "rejected mutations preserve old value");
+                engine.closeAbruptly();
+            }
+
+            try (LSMEngine reopened = LSMEngine.open(dir)) {
+                assertArrayEquals(original, reopened.get("a"), "old value survives crash recovery");
+            }
         } finally {
             deleteRecursively(dir);
         }
