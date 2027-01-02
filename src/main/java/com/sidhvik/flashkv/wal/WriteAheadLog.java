@@ -4,7 +4,6 @@ import com.sidhvik.flashkv.core.FileSync;
 
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
-import java.io.ByteArrayOutputStream;
 import java.io.Closeable;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
@@ -66,32 +65,40 @@ public final class WriteAheadLog implements Closeable {
                     + MAX_SANE_RECORD_BYTES + " bytes");
         }
 
-        ByteArrayOutputStream payloadBuffer = new ByteArrayOutputStream((int) payloadSize);
-        DataOutputStream payload = new DataOutputStream(payloadBuffer);
-        payload.writeInt(keyBytes.length);
-        payload.write(keyBytes);
-        if (value == null) {
-            payload.writeInt(-1);
-        } else {
-            payload.writeInt(value.length);
-            payload.write(value);
-        }
-        byte[] bytes = payloadBuffer.toByteArray();
+        int payloadLength = (int) payloadSize;
+        int valueLength = value == null ? -1 : value.length;
 
         CRC32 crc = new CRC32();
-        crc.update(bytes);
+        updateInt(crc, keyBytes.length);
+        crc.update(keyBytes);
+        updateInt(crc, valueLength);
+        if (value != null) {
+            crc.update(value);
+        }
 
         // Never acknowledge a later record behind a possibly incomplete write.
         appendFailed = true;
-        out.writeInt(bytes.length);
+        out.writeInt(payloadLength);
         out.writeInt((int) crc.getValue());
-        out.write(bytes);
+        out.writeInt(keyBytes.length);
+        out.write(keyBytes);
+        out.writeInt(valueLength);
+        if (value != null) {
+            out.write(value);
+        }
         out.flush();
-        sizeBytes += 2L * Integer.BYTES + bytes.length;
+        sizeBytes += 2L * Integer.BYTES + payloadLength;
         if (syncOnWrite) {
             fileOut.getFD().sync();
         }
         appendFailed = false;
+    }
+
+    private static void updateInt(CRC32 crc, int value) {
+        crc.update((value >>> 24) & 0xFF);
+        crc.update((value >>> 16) & 0xFF);
+        crc.update((value >>> 8) & 0xFF);
+        crc.update(value & 0xFF);
     }
 
     /**
