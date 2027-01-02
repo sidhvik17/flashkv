@@ -10,7 +10,6 @@ import java.io.ByteArrayInputStream;
 import java.io.Closeable;
 import java.io.DataInputStream;
 import java.io.IOException;
-import java.io.InputStream;
 import java.io.RandomAccessFile;
 import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
@@ -25,8 +24,9 @@ import java.util.NoSuchElementException;
  * (the data block stays on disk). A point lookup is:
  *
  *   1. Bloom filter check — O(k), rejects ~99% of absent keys with no I/O.
- *   2. Binary search of the sparse index — O(log(n / SPARSE_EVERY)).
- *   3. One block read + linear scan of at most SPARSE_EVERY entries.
+ *   2. Binary search of the sparse index — O(log(number of blocks)).
+ *   3. One block read + linear scan of at most SPARSE_EVERY entries. New tables
+ *      also finish a block once its encoded size reaches 4 KiB.
  */
 public final class SSTableReader implements Closeable {
 
@@ -70,14 +70,18 @@ public final class SSTableReader implements Closeable {
             }
 
             file.seek(indexOffset);
-            int indexSize = file.readInt();
+            byte[] indexBytes = new byte[(int) (bloomOffset - indexOffset)];
+            file.readFully(indexBytes);
+            DataInputStream index = new DataInputStream(new ByteArrayInputStream(indexBytes));
+
+            int indexSize = index.readInt();
             String[] indexKeys = new String[indexSize];
             long[] indexOffsets = new long[indexSize];
             for (int i = 0; i < indexSize; i++) {
-                byte[] keyBytes = new byte[file.readInt()];
-                file.readFully(keyBytes);
+                byte[] keyBytes = new byte[index.readInt()];
+                index.readFully(keyBytes);
                 indexKeys[i] = new String(keyBytes, StandardCharsets.UTF_8);
-                indexOffsets[i] = file.readLong();
+                indexOffsets[i] = index.readLong();
             }
 
             file.seek(bloomOffset);
@@ -143,9 +147,6 @@ public final class SSTableReader implements Closeable {
      * `from` instead of scanning from the start of the file.
      */
     public DataIterator rangeIterator(String from, String to) throws IOException {
-        if (from.compareTo(to) > 0) {
-            return new DataIterator(path, 0, from, to, 0);
-        }
         int blockIndex = floorIndex(from);
         long startOffset = blockIndex < 0 ? 0 : indexOffsets[blockIndex];
         return new DataIterator(path, indexOffset, from, to, startOffset);
@@ -203,7 +204,6 @@ public final class SSTableReader implements Closeable {
      * superseded SSTable files while open (including on Windows).
      */
     public static final class DataIterator implements EntryIterator {
-        private final Path path;
         private final DataInputStream in;
         private final long dataEnd;
         private final String toInclusive;
@@ -218,32 +218,15 @@ public final class SSTableReader implements Closeable {
 
         private DataIterator(Path path, long dataEnd, String fromInclusive, String toInclusive,
                              long startOffset) throws IOException {
-            this.path = path;
             this.dataEnd = dataEnd;
             this.toInclusive = toInclusive;
-            this.position = startOffset;
-            if (startOffset >= dataEnd) {
-                this.in = null;
-                this.closed = true;
-                return;
-            }
-            InputStream raw = Files.newInputStream(path);
-            DataInputStream stream;
-            try {
-                stream = new DataInputStream(new BufferedInputStream(raw));
-            } catch (Throwable e) {
-                try {
-                    raw.close();
-                } catch (IOException closeFailure) {
-                    e.addSuppressed(closeFailure);
-                }
-                throw e;
-            }
-            this.in = stream;
+            this.in = new DataInputStream(new BufferedInputStream(Files.newInputStream(path)));
             try {
                 in.skipNBytes(startOffset);
+                this.position = startOffset;
                 advance(fromInclusive);
             } catch (Throwable e) {
+                // The caller never gets this iterator, so nobody else can close it.
                 close();
                 throw e;
             }
@@ -252,21 +235,15 @@ public final class SSTableReader implements Closeable {
         private void advance(String fromInclusive) throws IOException {
             while (position < dataEnd) {
                 int keyLength = in.readInt();
-                if (keyLength < 0) {
-                    throw new IOException("Negative key length in SSTable: " + path);
-                }
                 byte[] keyBytes = new byte[keyLength];
                 in.readFully(keyBytes);
                 int valueLength = in.readInt();
-                if (valueLength < -1) {
-                    throw new IOException("Invalid value length in SSTable: " + path);
-                }
                 byte[] value = null;
                 if (valueLength >= 0) {
                     value = new byte[valueLength];
                     in.readFully(value);
                 }
-                position += 4L + keyLength + 4L + Math.max(0, valueLength);
+                position += 4 + keyLength + 4 + Math.max(0, valueLength);
                 String key = new String(keyBytes, StandardCharsets.UTF_8);
                 if (fromInclusive != null && key.compareTo(fromInclusive) < 0) {
                     continue;
@@ -310,13 +287,10 @@ public final class SSTableReader implements Closeable {
                 return;
             }
             closed = true;
-            nextEntry = null;
-            if (in != null) {
-                try {
-                    in.close();
-                } catch (IOException ignored) {
-                    // Best effort: the stream is read-only.
-                }
+            try {
+                in.close();
+            } catch (IOException ignored) {
+                // Best effort: the stream is read-only.
             }
         }
     }

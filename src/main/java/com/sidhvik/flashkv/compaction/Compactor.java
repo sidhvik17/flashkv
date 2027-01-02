@@ -25,15 +25,18 @@ public final class Compactor {
     /** Merges the given tables (newest first) into outputFile. */
     public static void compact(List<SSTableReader> tablesNewestFirst, Path outputFile) throws IOException {
         List<MergedIterator.Source> sources = new ArrayList<>();
-        for (SSTableReader table : tablesNewestFirst) {
-            sources.add(new MergedIterator.Source(table.iterator(), table.sequence()));
-        }
-        int estimatedCount = 0;
-        for (SSTableReader table : tablesNewestFirst) {
-            estimatedCount += table.entryCount();
-        }
-        try (MergedIterator merged = new MergedIterator(sources, true)) {
-            SSTableWriter.write(outputFile, merged, estimatedCount);
+        // Opening an iterator or the merge can fail after other tables are already open.
+        try {
+            for (SSTableReader table : tablesNewestFirst) {
+                sources.add(new MergedIterator.Source(table.iterator(), table.sequence()));
+            }
+            int estimatedCount = 0;
+            for (SSTableReader table : tablesNewestFirst) {
+                estimatedCount += table.entryCount();
+            }
+            SSTableWriter.write(outputFile, new MergedIterator(sources, true), estimatedCount);
+        } finally {
+            MergedIterator.closeSources(sources);
         }
     }
 }

@@ -4,10 +4,16 @@ import com.sidhvik.flashkv.core.Entry;
 import com.sidhvik.flashkv.core.EntryIterator;
 import com.sidhvik.flashkv.engine.LSMEngine;
 
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.PrintStream;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.HexFormat;
+import java.util.Locale;
 import java.util.Scanner;
 
 /** Interactive REPL over the engine. Usage: java ... FlashKV [dataDir] */
@@ -32,6 +38,8 @@ public final class FlashKV {
               Keys containing spaces must be enclosed in double quotes.
               Example: put "my key" hello world
             """;
+
+    private static final int MAX_HEX_BYTES = 64;
 
     public static void main(String[] args) throws Exception {
         int exitCode = run(args, System.in, System.out, System.err);
@@ -59,17 +67,26 @@ public final class FlashKV {
         String folder = args.length == 0 ? "flashkv-data" : args[0];
         Path dir;
         LSMEngine engine;
+        boolean newStore;
+
         try {
             dir = Path.of(folder);
+            newStore = !Files.isDirectory(dir) || isNewStore(dir);
             engine = LSMEngine.open(dir);
-        } catch (Exception e) {
+        } catch (Throwable e) {
             err.println(("Could not open store at " + folder + ": " + e).replaceAll("\\R", " "));
             return 1;
         }
 
         try (engine) {
             out.println("FlashKV ready at " + dir.toAbsolutePath());
+
+            if (newStore) {
+                out.println("This is a new, empty store.");
+            }
+
             out.println("Type 'help' to see available commands.");
+
             Scanner scanner = new Scanner(in);
             while (scanner.hasNextLine()) {
                 String line = scanner.nextLine().trim();
@@ -80,12 +97,21 @@ public final class FlashKV {
                     if (!execute(engine, line, out)) {
                         break;
                     }
-                } catch (Exception e) {
-                    out.println("error: " + e.getMessage());
+                } catch (Throwable t) {
+                    out.println("error: " + String.valueOf(t).replaceAll("\\R", " "));
                 }
             }
         }
         return 0;
+    }
+
+    private static boolean isNewStore(Path dir) throws IOException {
+        try (var files = Files.list(dir)) {
+            return files.noneMatch(path -> {
+                String name = path.getFileName().toString();
+                return name.equals("wal.log") || name.startsWith("sstable-");
+            });
+        }
     }
 
     private record ParsedKey(String key, String rest) {}
@@ -128,9 +154,24 @@ public final class FlashKV {
         );
     }
 
+    /** Returns the value as text, or as hex if it is not valid UTF-8 or has control characters other than tab. */
+    private static String formatValue(byte[] value) {
+        try {
+            String text = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(value)).toString();
+            if (text.chars().noneMatch(c -> c != '\t' && Character.isISOControl(c))) {
+                return text;
+            }
+        } catch (CharacterCodingException e) {
+            // Not valid UTF-8, so it is shown as hex below.
+        }
+        int shown = Math.min(value.length, MAX_HEX_BYTES);
+        String hex = HexFormat.of().formatHex(value, 0, shown);
+        return "(" + value.length + " bytes) 0x" + hex + (shown < value.length ? "..." : "");
+    }
+
     public static boolean execute(LSMEngine engine, String line, PrintStream out) throws Exception {
         String[] parts = line.trim().split("\\s+", 2);
-        String command = parts[0].toLowerCase();
+        String command = parts[0].toLowerCase(Locale.ROOT);
         switch (command) {
             case "put" -> {
                 ParsedKey parsed = parseKey(parts.length < 2 ? "" : parts[1]);
@@ -148,7 +189,7 @@ public final class FlashKV {
                     break;
                 }
                 byte[] value = engine.get(parsed.key());
-                out.println(value == null ? "(nil)" : new String(value, StandardCharsets.UTF_8));
+                out.println(value == null ? "(nil)" : formatValue(value));
             }
             case "del" -> {
                 ParsedKey parsed = parseKey(parts.length < 2 ? "" : parts[1]);
@@ -156,8 +197,13 @@ public final class FlashKV {
                     out.println("Usage: del <key>");
                     break;
                 }
-                engine.delete(parsed.key());
-                out.println("ok");
+
+                if (engine.get(parsed.key()) == null) {
+                    out.println("(not found)");
+                } else {
+                    engine.delete(parsed.key());
+                    out.println("ok");
+                }
             }
             case "scan" -> {
                 ParsedKey from = parseKey(parts.length < 2 ? "" : parts[1]);
@@ -170,7 +216,7 @@ public final class FlashKV {
                 try (EntryIterator entries = engine.iterator(from.key(), to.key())) {
                     while (entries.hasNext()) {
                         Entry entry = entries.next();
-                        out.println(entry.key() + " = " + new String(entry.value(), StandardCharsets.UTF_8));
+                        out.println(entry.key() + " = " + formatValue(entry.value()));
                         count++;
                     }
                 }

@@ -5,7 +5,6 @@ import com.sidhvik.flashkv.core.EntryIterator;
 
 import java.io.Closeable;
 import java.io.IOException;
-import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.Iterator;
@@ -60,52 +59,31 @@ public final class MergedIterator implements EntryIterator {
     private final boolean dropTombstones;
     private Entry nextEntry;
     private String lastEmittedKey;
-    private boolean initialized;
-    private boolean closed;
 
     public MergedIterator(List<Source> sources, boolean dropTombstones) {
         this.sources = new ArrayList<>(sources);
         this.dropTombstones = dropTombstones;
-    }
-
-    private void ensureInitialized() {
-        if (initialized || closed) {
-            return;
-        }
-        initialized = true;
-        try {
-            for (Source source : sources) {
-                Cursor cursor = new Cursor(source.iterator(), source.recency());
-                if (cursor.advance()) {
-                    heap.add(cursor);
-                }
+        for (Source source : sources) {
+            Cursor cursor = new Cursor(source.iterator(), source.recency());
+            if (cursor.advance()) {
+                heap.add(cursor);
             }
-            computeNext();
-        } catch (Throwable e) {
-            closeOnError(e);
-            throw e;
         }
+        computeNext();
     }
 
     @Override
     public boolean hasNext() {
-        ensureInitialized();
         return nextEntry != null;
     }
 
     @Override
     public Entry next() {
-        ensureInitialized();
         if (nextEntry == null) {
             throw new NoSuchElementException();
         }
         Entry result = nextEntry;
-        try {
-            computeNext();
-        } catch (Throwable e) {
-            closeOnError(e);
-            throw e;
-        }
+        computeNext();
         return result;
     }
 
@@ -127,55 +105,19 @@ public final class MergedIterator implements EntryIterator {
             nextEntry = entry;
             return;
         }
-        closeAfterExhaustion();
-    }
-
-    private void closeAfterExhaustion() {
-        try {
-            close();
-        } catch (IOException e) {
-            throw new UncheckedIOException(e);
-        }
-    }
-
-    private void closeOnError(Throwable cause) {
-        try {
-            close();
-        } catch (Throwable closeFailure) {
-            if (closeFailure != cause) {
-                cause.addSuppressed(closeFailure);
-            }
-        }
     }
 
     @Override
     public void close() throws IOException {
-        if (closed) {
-            return;
-        }
-        closed = true;
-        nextEntry = null;
-        heap.clear();
-        Throwable failure = null;
+        closeSources(sources);
+    }
+
+    /** Closes every source. Static, so it also works when the constructor has failed. */
+    public static void closeSources(List<Source> sources) throws IOException {
         for (Source source : sources) {
             if (source.iterator() instanceof Closeable closeable) {
-                try {
-                    closeable.close();
-                } catch (Throwable e) {
-                    if (failure == null) {
-                        failure = e;
-                    } else if (failure != e) {
-                        failure.addSuppressed(e);
-                    }
-                }
+                closeable.close();
             }
-        }
-        switch (failure) {
-            case null -> {}
-            case IOException e -> throw e;
-            case RuntimeException e -> throw e;
-            case Error e -> throw e;
-            default -> throw new IOException(failure);
         }
     }
 }
