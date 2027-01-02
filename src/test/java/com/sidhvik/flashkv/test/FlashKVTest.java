@@ -7,6 +7,7 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.PrintStream;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
@@ -25,7 +26,9 @@ public final class FlashKVTest {
         testInvalidArgumentsPrintUsageAndFail();
         testOpenFailureForFilePath();
         testOpenFailureForLockedStore();
+        testDamagedTableIsReportedAndSessionContinues();
         testInvalidPathIsReported();
+        testNewStoreWarning();
         testRunExecutesRepl();
         testReadmeSession();
         testInvalidArgsPrintUsage();
@@ -34,9 +37,98 @@ public final class FlashKVTest {
         testHelpListsCommands();
         testUnknownCommandSuggestsHelp();
         testExitAndQuit();
+        testDeleteMissingKeyDoesNotMutateDb();
+        testDeleteExistingKey();
+        testDeleteSameKeyTwice();
+        testDeleteKeyFromSSTable();
         testValidFlow();
         testQuotedKeys();
         testPutPreservesValue();
+        testTextValuesPrintAsBefore();
+        testNonTextValuesPrintAsHex();
+    }
+
+    private static void testDeleteMissingKeyDoesNotMutateDb() throws Exception {
+        withEngine((engine, out, buffer) -> {
+            String before = engine.stats();
+
+            FlashKV.execute(engine, "del missing", out);
+
+            Asserts.assertEquals(
+                    "(not found)" + System.lineSeparator(),
+                    buffer.toString(StandardCharsets.UTF_8),
+                    "deleting a missing key should print not found"
+            );
+            Asserts.assertEquals(
+                    before,
+                    engine.stats(),
+                    "deleting a missing key must not mutate database stats"
+            );
+        });
+    }
+
+    private static void testDeleteExistingKey() throws Exception {
+        withEngine((engine, out, buffer) -> {
+            engine.put("existing", "value".getBytes(StandardCharsets.UTF_8));
+
+            FlashKV.execute(engine, "del existing", out);
+
+            Asserts.assertEquals(
+                    "ok" + System.lineSeparator(),
+                    buffer.toString(StandardCharsets.UTF_8),
+                    "deleting an existing key should print ok"
+            );
+            Asserts.assertNull(
+                    engine.get("existing"),
+                    "deleted key should no longer exist"
+            );
+        });
+    }
+
+    private static void testDeleteSameKeyTwice() throws Exception {
+        withEngine((engine, out, buffer) -> {
+            engine.put("twice", "value".getBytes(StandardCharsets.UTF_8));
+
+            FlashKV.execute(engine, "del twice", out);
+            FlashKV.execute(engine, "del twice", out);
+
+            Asserts.assertEquals(
+                    "ok" + System.lineSeparator()
+                            + "(not found)" + System.lineSeparator(),
+                    buffer.toString(StandardCharsets.UTF_8),
+                    "first delete should succeed and second should report not found"
+            );
+        });
+    }
+
+    private static void testDeleteKeyFromSSTable() throws Exception {
+        Path tempDir = Files.createTempDirectory("flashkv-sstable-delete-test-");
+        try {
+            // Flush the key to an SSTable, then reopen to clear the read cache.
+            try (LSMEngine engine = LSMEngine.open(tempDir)) {
+                engine.put("sstable-key", "value".getBytes(StandardCharsets.UTF_8));
+                engine.flush();
+            }
+
+            try (LSMEngine engine = LSMEngine.open(tempDir);
+                 ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+                 PrintStream out = new PrintStream(buffer, true, StandardCharsets.UTF_8)) {
+
+                FlashKV.execute(engine, "del sstable-key", out);
+
+                Asserts.assertEquals(
+                        "ok" + System.lineSeparator(),
+                        buffer.toString(StandardCharsets.UTF_8),
+                        "deleting a key from an SSTable should print ok"
+                );
+                Asserts.assertNull(
+                        engine.get("sstable-key"),
+                        "key from SSTable should be deleted"
+                );
+            }
+        } finally {
+            deleteRecursively(tempDir);
+        }
     }
 
     private static void testHelpOptions() throws Exception {
@@ -120,6 +212,41 @@ public final class FlashKVTest {
         }
     }
 
+    private static void testDamagedTableIsReportedAndSessionContinues() throws Exception {
+        int[] lengths = {10_000, 2147483647};
+        for (int length : lengths) {
+            Path tempDir = Files.createTempDirectory("flashkv-cli-damaged-table-test-");
+            try {
+                try (LSMEngine engine = LSMEngine.open(tempDir)) {
+                    engine.put("a", "1".getBytes(StandardCharsets.UTF_8));
+                }
+                Path table = tempDir.resolve("sstable-0000000000000001.db");
+                Asserts.assertTrue(Files.exists(table), "table file should exist: " + table);
+                try (java.io.RandomAccessFile file = new java.io.RandomAccessFile(table.toFile(), "rw")) {
+                    file.seek(5);
+                    file.writeInt(length);
+                }
+                String expectedError;
+                if (length == 10_000) {
+                    expectedError = "error: java.io.EOFException";
+                } else {
+                    expectedError = "error: java.lang.OutOfMemoryError: Requested array size exceeds VM limit";
+                }
+                CliResult result = runCliWithInput("get a\nget b\nexit\n", tempDir.toString());
+                Asserts.assertTrue(result.stdout().lines().anyMatch(line -> line.equals(expectedError)),
+                        "expected one line '" + expectedError + "' in output: " + result.stdout());
+                Asserts.assertTrue(!result.stdout().contains("error: null"),
+                        "a damaged read should not print 'error: null': " + result.stdout());
+                Asserts.assertTrue(result.stdout().contains("(nil)"),
+                        "the command after the error should still work: " + result.stdout());
+                Asserts.assertTrue(result.stdout().contains("bye"),
+                        "the REPL session should still exit: " + result.stdout());
+            } finally {
+                deleteRecursively(tempDir);
+            }
+        }
+    }
+
     private static void testInvalidPathIsReported() throws Exception {
         boolean invalidPath;
         try {
@@ -136,6 +263,86 @@ public final class FlashKVTest {
         Asserts.assertEquals(1, result.exitCode(), "an invalid path should fail");
         Asserts.assertTrue(result.stderr().contains("*"), "invalid-path error should include the folder");
         Asserts.assertEquals(1L, result.stderr().lines().count(), "invalid-path error should be one line");
+    }
+
+    private static void testNewStoreWarning() throws Exception {
+        Path tempDir = Files.createTempDirectory("flashkv-new-store-test-");
+
+        try {
+            // Case 1: A missing folder should display the new-store warning.
+            Path missingStore = tempDir.resolve("missing-store");
+
+            CliResult firstRun = runCliWithInput("exit\n", missingStore.toString());
+            var firstLines = firstRun.stdout().lines().toList();
+
+            Asserts.assertEquals(0, firstRun.exitCode(), "opening a missing folder should succeed");
+            Asserts.assertEquals(4, firstLines.size(), "first run should print exactly four lines");
+            Asserts.assertTrue(firstLines.get(0).startsWith("FlashKV ready at "),
+                    "first line should announce the store");
+            Asserts.assertEquals("This is a new, empty store.", firstLines.get(1),
+                    "missing folder should display the new-store warning");
+            Asserts.assertEquals("Type 'help' to see available commands.", firstLines.get(2),
+                    "help message should follow the warning");
+            Asserts.assertEquals("bye", firstLines.get(3), "exit should print bye");
+            Asserts.assertEquals("", firstRun.stderr(), "first run should not print errors");
+
+            // Case 2: Reopening the same empty store should not display the warning.
+            CliResult secondRun = runCliWithInput("exit\n", missingStore.toString());
+            var secondLines = secondRun.stdout().lines().toList();
+
+            Asserts.assertEquals(0, secondRun.exitCode(), "reopening the store should succeed");
+            Asserts.assertEquals(3, secondLines.size(), "second run should print exactly three lines");
+            Asserts.assertTrue(secondLines.get(0).startsWith("FlashKV ready at "),
+                    "second run should announce the store");
+            Asserts.assertEquals("Type 'help' to see available commands.", secondLines.get(1),
+                    "help message should appear without a new-store warning");
+            Asserts.assertEquals("bye", secondLines.get(2), "exit should print bye");
+            Asserts.assertEquals("", secondRun.stderr(), "second run should not print errors");
+
+            // Case 3: A folder containing only an SSTable should not be considered new.
+            Path tableStore = tempDir.resolve("table-store");
+            Files.createDirectory(tableStore);
+
+            try (LSMEngine engine = LSMEngine.open(tableStore)) {
+                engine.put("table-key", "value".getBytes(StandardCharsets.UTF_8));
+                engine.flush();
+            }
+
+            Files.deleteIfExists(tableStore.resolve("wal.log"));
+            Files.deleteIfExists(tableStore.resolve("LOCK"));
+
+            try (var files = Files.list(tableStore)) {
+                Asserts.assertTrue(
+                        files.anyMatch(path -> path.getFileName().toString().startsWith("sstable-")),
+                        "test setup should contain an SSTable");
+            }
+
+            CliResult tableResult = runCliWithInput("exit\n", tableStore.toString());
+            var tableLines = tableResult.stdout().lines().toList();
+
+            Asserts.assertEquals(0, tableResult.exitCode(), "opening an SSTable-only store should succeed");
+            Asserts.assertEquals(3, tableLines.size(), "SSTable-only store should not show a warning");
+            Asserts.assertEquals("Type 'help' to see available commands.", tableLines.get(1),
+                    "help message should appear without a new-store warning");
+            Asserts.assertEquals("", tableResult.stderr(), "SSTable-only store should not print errors");
+
+            // Case 4: A folder containing only an unrelated file should be considered new.
+            Path unrelatedStore = tempDir.resolve("unrelated-store");
+            Files.createDirectory(unrelatedStore);
+            Files.writeString(unrelatedStore.resolve("photos.db"), "photos");
+
+            CliResult unrelatedResult = runCliWithInput("exit\n", unrelatedStore.toString());
+            var unrelatedLines = unrelatedResult.stdout().lines().toList();
+
+            Asserts.assertEquals(0, unrelatedResult.exitCode(), "opening the unrelated-file folder should succeed");
+            Asserts.assertEquals(4, unrelatedLines.size(), "unrelated-file folder should show the warning");
+            Asserts.assertEquals("This is a new, empty store.", unrelatedLines.get(1),
+                    "unrelated files should not count as an existing store");
+            Asserts.assertEquals("", unrelatedResult.stderr(), "unrelated-file store should not print errors");
+
+        } finally {
+            deleteRecursively(tempDir);
+        }
     }
 
     private static void testRunExecutesRepl() throws Exception {
@@ -413,6 +620,41 @@ public final class FlashKVTest {
                     engine.get("k"),
                     "put should preserve double spaces and quotes"
             );
+        });
+    }
+
+    private static void testTextValuesPrintAsBefore() throws Exception {
+        String[] values = {"hello", "\u0928\u092e\u0938\u094d\u0924\u0947", "\uD83D\uDE00", "a\tb", ""};
+        for (String value : values) {
+            assertShownAs(value.getBytes(StandardCharsets.UTF_8), value);
+        }
+    }
+
+    private static void testNonTextValuesPrintAsHex() throws Exception {
+        assertShownAs(ByteBuffer.allocate(8).putLong(200).array(), "(8 bytes) 0x00000000000000c8");
+        assertShownAs(ByteBuffer.allocate(8).putLong(201).array(), "(8 bytes) 0x00000000000000c9");
+        assertShownAs("a\nb".getBytes(StandardCharsets.UTF_8), "(3 bytes) 0x610a62");
+        assertShownAs(new byte[] {0x1b, '[', '2', 'J'}, "(4 bytes) 0x1b5b324a");
+        assertShownAs(new byte[64], "(64 bytes) 0x" + "00".repeat(64));
+        assertShownAs(new byte[65], "(65 bytes) 0x" + "00".repeat(64) + "...");
+        assertShownAs(new byte[] {(byte) 0xff, 'A'}, "(2 bytes) 0xff41");
+        assertShownAs(new byte[] {0x7f}, "(1 bytes) 0x7f");
+    }
+
+    private static void assertShownAs(byte[] value, String expected) throws Exception {
+        withEngine((engine, out, buffer) -> {
+            engine.put("k", value);
+
+            FlashKV.execute(engine, "get k", out);
+            Asserts.assertEquals(expected + System.lineSeparator(), buffer.toString(StandardCharsets.UTF_8),
+                    "get should show the value correctly");
+
+            buffer.reset();
+            FlashKV.execute(engine, "scan k k", out);
+            Asserts.assertEquals(
+                    "k = " + expected + System.lineSeparator() + "(1 entries)" + System.lineSeparator(),
+                    buffer.toString(StandardCharsets.UTF_8),
+                    "scan should show the value correctly");
         });
     }
 

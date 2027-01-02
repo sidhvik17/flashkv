@@ -5,6 +5,9 @@ import com.sidhvik.flashkv.engine.LSMEngine;
 import com.sidhvik.flashkv.sstable.SSTableWriter;
 
 import java.io.IOException;
+import java.io.SyncFailedException;
+import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -20,7 +23,7 @@ import static com.sidhvik.flashkv.test.Asserts.*;
 
 public final class EngineTest {
 
-    public static void run() throws IOException {
+    public static void run() throws Exception {
         basicPutGetDelete();
         callerMutatingPutValueDoesNotChangeStore();
         callerMutatingGetValueDoesNotChangeStore();
@@ -28,21 +31,30 @@ public final class EngineTest {
         reopenedTableGetReturnsDefensiveCopy();
         reopenedMemtableGetReturnsDefensiveCopy();
         walRecoveryAfterReopen();
+        syncOnWriteSurvivesRotationAndReopen();
+        flushRecoversAfterFailedFirstWrite();
         writesSurviveTornWalRecovery();
+        deletedKeyStaysDeletedAfterCrash();
         recoveryKeepsOnlyCompleteWalRecords();
         flushedDataSurvivesReopen();
+        walRecoveryKeepsNewestWriteAfterCrash();
+        overwriteAfterCompactionAndReopenWins();
         deleteShadowsOlderSSTable();
         compactionShrinksTablesAndKeepsData();
         compactionReducesSSTableBytes();
         statsReportsWalBytes();
         compactingSingleTableDropsTombstones();
         compactionKeepsNoEmptyTable();
+        compactionLeavesNoOldValueOnDisk();
+        compactAndCrashWritesTheMemtableFirst();
         compactingCleanSingleTableLeavesItAlone();
         scanMergesAllLayers();
         directoryLockRejectsSecondEngine();
         failedCloseReleasesLockAndRecoversData();
         openRejectsInvalidConfigBeforeCreatingDirectory();
         openAcceptsMinimumConfig();
+        changingConfigAfterOpenDoesNotAffectStore();
+        configCopyCopiesAllFields();
         getRejectsNullKey();
         deleteRejectsNullKey();
         scanRejectsNullBounds();
@@ -51,7 +63,9 @@ public final class EngineTest {
         strayFileWithATableLikeNameIsIgnored();
         failedOpenReleasesTheLockAndEveryTable();
         failedOpenAfterTheTablesLoadReleasesEverything();
-        tablesNamedInTheComputersDigitsStillLoad();
+        tableNamesAndCommandsDoNotDependOnTheComputersLanguage();
+        otherDigitsCopyOfAPlainTableIsLeftAlone();
+        signedTableNameIsOpenedWithoutRenaming();
         repeatedOverwritesKeepWalBounded();
         explicitWalLimitTriggersFlush();
         defaultWalLimitPreservesMemtableFlushBehaviour();
@@ -61,16 +75,21 @@ public final class EngineTest {
         deleteRejectsInvalidUnicodeKey();
         scanRejectsInvalidUnicodeBounds();
         validSurrogatePairsWorkAcrossFlush();
+        keysUseStringOrderAcrossCompaction();
         tableLeftHalfWrittenByACrashIsRemovedOnOpen();
         flushAndCompactionLeaveNoTemporaryFile();
         failedTableWriteLeavesNoFile();
         damagedTableWithItsFinalNameStillFails();
+        failedNewTableOpenDeletesFile();
         flushWorksWhileTheThreadIsInterrupted();
+        cacheRespectsByteLimitAndEvictsMultipleSmallEntries();
+        cacheCountsReplacedLargerValueAndMultibyteKeys();
+        defaultCacheLimitBoundsLargeValues();
     }
 
     private static void failedCloseReleasesLockAndRecoversData() throws IOException {
         Path dir = tempDir();
-        Path blocker = dir.resolve(String.format("sstable-%016d.db", 1));
+        Path blocker = dir.resolve(String.format(Locale.ROOT, "sstable-%016d.db", 1));
         byte[] value = "v".getBytes(StandardCharsets.UTF_8);
 
         try (LSMEngine engine = LSMEngine.open(dir)) {
@@ -241,6 +260,90 @@ public final class EngineTest {
         }
     }
 
+    private static void flushRecoversAfterFailedFirstWrite() throws IOException {
+        String os = System.getProperty("os.name");
+        boolean linux = os.equals("Linux");
+        if (!linux && !os.startsWith("Windows")) {
+            return;
+        }
+
+        Path dir = tempDir();
+        try {
+            Path log = dir.resolve("wal.log");
+            LSMEngine.Config config = new LSMEngine.Config();
+            if (linux) {
+                // The null device accepts writes but rejects sync.
+                Files.createSymbolicLink(log, Path.of("/dev/null"));
+                config.syncOnWrite = true;
+            }
+            try (LSMEngine engine = LSMEngine.open(dir, config)) {
+                if (linux) {
+                    try {
+                        engine.put("first", value(1));
+                        throw new AssertionError("sync on the null device succeeded");
+                    } catch (SyncFailedException expected) {
+                        // The failed put left the memtable empty.
+                    }
+                } else {
+                    // Windows enforces the lock against writes from other handles.
+                    try (FileChannel other = FileChannel.open(log, StandardOpenOption.WRITE);
+                         FileLock lock = other.lock()) {
+                        try {
+                            engine.put("first", value(1));
+                            throw new AssertionError("write to locked WAL succeeded");
+                        } catch (IOException expected) {
+                            // Release the lock before flushing.
+                        }
+                    }
+                }
+
+                try {
+                    engine.put("blocked", value(2));
+                    throw new AssertionError("write after failure succeeded");
+                } catch (IOException e) {
+                    assertTrue(e.getMessage().contains("flush()"), "error explains how to recover");
+                }
+                engine.flush();
+                engine.put("later", value(3));
+                engine.closeAbruptly();
+            }
+            try (LSMEngine reopened = LSMEngine.open(dir)) {
+                assertNull(reopened.get("first"), "discard failed write");
+                assertNull(reopened.get("blocked"), "discard blocked write");
+                assertArrayEquals(value(3), reopened.get("later"), "write after flush survives a crash");
+            }
+        } finally {
+            deleteRecursively(dir);
+        }
+    }
+
+    private static void syncOnWriteSurvivesRotationAndReopen() throws IOException {
+        LSMEngine.Config config = new LSMEngine.Config();
+        assertTrue(!config.syncOnWrite, "WAL sync is opt-in");
+        config.syncOnWrite = true;
+        Path dir = tempDir();
+        try {
+            LSMEngine engine = LSMEngine.open(dir, config);
+            try {
+                engine.put("old", value(1));
+                engine.flush();
+                // Both mutations must use the new WAL descriptor after rotation.
+                engine.delete("old");
+                engine.put("new", value(2));
+            } finally {
+                engine.closeAbruptly();
+            }
+
+            try (LSMEngine reopened = LSMEngine.open(dir, config)) {
+                assertNull(reopened.get("old"), "synced tombstone shadows the flushed value");
+                assertArrayEquals(value(2), reopened.get("new"), "synced put survives reopen");
+                reopened.put("later", value(3));
+            }
+        } finally {
+            deleteRecursively(dir);
+        }
+    }
+
     private static void walRecoveryAfterReopen() throws IOException {
         Path dir = tempDir();
         try {
@@ -258,6 +361,42 @@ public final class EngineTest {
                 assertArrayEquals("crash-value".getBytes(StandardCharsets.UTF_8),
                         reopened.get("crash-key"), "WAL replay restores put");
                 assertNull(reopened.get("crash-deleted"), "WAL replay restores tombstone");
+            }
+        } finally {
+            deleteRecursively(dir);
+        }
+    }
+
+    private static void deletedKeyStaysDeletedAfterCrash() throws IOException {
+        Path dir = tempDir();
+        try {
+            LSMEngine.Config config = new LSMEngine.Config();
+            config.memtableFlushBytes = 64L << 20;
+
+            byte[] liveValue = "live-value".getBytes(StandardCharsets.UTF_8);
+
+            try (LSMEngine engine = LSMEngine.open(dir, config)) {
+                engine.put("crash-key", "crash-value".getBytes(StandardCharsets.UTF_8));
+                engine.put("live-key", liveValue);
+                engine.flush();
+                engine.delete("crash-key");
+                engine.closeAbruptly();
+            }
+
+            try (LSMEngine reopened = LSMEngine.open(dir, config)) {
+                List<Entry> results = reopened.scan("a", "z");
+
+                assertEquals(1, results.size(),
+                        "scan must return exactly one live key");
+                assertEquals("live-key", results.get(0).key(),
+                        "scan must exclude the deleted key");
+                assertArrayEquals(liveValue, results.get(0).value(),
+                        "scan must preserve the live value");
+
+                assertNull(reopened.get("crash-key"),
+                        "deleted key stays deleted after crash");
+                assertArrayEquals(liveValue, reopened.get("live-key"),
+                        "live key survives the crash");
             }
         } finally {
             deleteRecursively(dir);
@@ -333,6 +472,49 @@ public final class EngineTest {
                 for (int i = 0; i < 500; i++) {
                     assertArrayEquals(value(i), engine.get(key(i)), "sstable read after reopen " + i);
                 }
+            }
+        } finally {
+            deleteRecursively(dir);
+        }
+    }
+
+    private static void walRecoveryKeepsNewestWriteAfterCrash() throws IOException {
+        Path dir = tempDir();
+        try {
+            LSMEngine engine = LSMEngine.open(dir);
+            engine.put("a", "1".getBytes(StandardCharsets.UTF_8));
+            engine.delete("a");
+            engine.put("b", "1".getBytes(StandardCharsets.UTF_8));
+            engine.delete("b");
+            engine.put("b", "2".getBytes(StandardCharsets.UTF_8));
+            engine.closeAbruptly();
+
+            try (LSMEngine reopened = LSMEngine.open(dir)) {
+                assertNull(reopened.get("a"), "deleted key stays deleted after WAL recovery");
+                assertArrayEquals("2".getBytes(StandardCharsets.UTF_8),
+                        reopened.get("b"), "put after delete wins after WAL recovery");
+            }
+        } finally {
+            deleteRecursively(dir);
+        }
+    }
+
+    private static void overwriteAfterCompactionAndReopenWins() throws IOException {
+        Path dir = tempDir();
+        try {
+            try (LSMEngine engine = LSMEngine.open(dir)) {
+                engine.put("k", "old".getBytes(StandardCharsets.UTF_8));
+                engine.flush();
+                engine.put("other", "1".getBytes(StandardCharsets.UTF_8));
+                engine.flush();
+                engine.compact();
+            }
+            try (LSMEngine engine = LSMEngine.open(dir)) {
+                engine.put("k", "new".getBytes(StandardCharsets.UTF_8));
+            }
+            try (LSMEngine engine = LSMEngine.open(dir)) {
+                assertArrayEquals("new".getBytes(StandardCharsets.UTF_8),
+                        engine.get("k"), "overwrite after compaction and reopen wins");
             }
         } finally {
             deleteRecursively(dir);
@@ -424,6 +606,89 @@ public final class EngineTest {
         }
     }
 
+    private static void cacheRespectsByteLimitAndEvictsMultipleSmallEntries() throws IOException {
+        Path dir = tempDir();
+        try {
+            LSMEngine.Config config = new LSMEngine.Config();
+            config.cacheMaxBytes = 800;
+
+            try (LSMEngine engine = LSMEngine.open(dir, config)) {
+                byte[] small = new byte[40];
+                for (int i = 0; i < 4; i++) {
+                    engine.put("k" + i, small); // 4 * (2 + 40 + 150) = 768 bytes
+                }
+                assertEquals(4L, extractCacheEntries(engine.stats()), "all four small entries fit");
+                assertEquals(768L, extractCacheBytes(engine.stats()), "cache bytes match small entries");
+
+                byte[] big = new byte[640]; // 3 + 640 + 150 = 793 bytes -> evicts all four small entries
+                engine.put("big", big);
+                assertEquals(1L, extractCacheEntries(engine.stats()), "big entry evicts small entries");
+                assertEquals(793L, extractCacheBytes(engine.stats()), "cache bytes match big entry");
+
+                byte[] oversized = new byte[648]; // 3 + 648 + 150 = 801 bytes -> exceeds limit
+                engine.put("big", oversized); // exceeds limit -> removes stale cached "big"
+                assertEquals(0L, extractCacheEntries(engine.stats()), "oversized overwrite not cached");
+                assertEquals(0L, extractCacheBytes(engine.stats()), "cache bytes drop to zero");
+                assertArrayEquals(oversized, engine.get("big"), "oversized value still readable from memtable");
+                assertEquals(0L, extractCacheEntries(engine.stats()), "oversized read is not cached");
+            }
+        } finally {
+            deleteRecursively(dir);
+        }
+    }
+
+    private static void cacheCountsReplacedLargerValueAndMultibyteKeys() throws IOException {
+        Path dir = tempDir();
+        try {
+            LSMEngine.Config config = new LSMEngine.Config();
+            config.cacheMaxBytes = 400;
+            String emojiKey = "\uD83D\uDE00"; // 4 UTF-8 bytes, 2 UTF-16 chars
+
+            try (LSMEngine engine = LSMEngine.open(dir, config)) {
+                engine.put(emojiKey, new byte[10]); // 4 + 10 + 150 = 164 bytes
+                engine.put("b", new byte[30]);      // 1 + 30 + 150 = 181 bytes (total 345)
+                assertEquals(345L, extractCacheBytes(engine.stats()), "UTF-8 key bytes and overhead included");
+
+                byte[] larger = new byte[80];
+                engine.put(emojiKey, larger); // 4 + 80 + 150 = 234 bytes -> evicts "b"
+                assertEquals(1L, extractCacheEntries(engine.stats()), "b evicted when emojiKey grows");
+                assertEquals(234L, extractCacheBytes(engine.stats()), "cache bytes track grown entry");
+                assertArrayEquals(larger, engine.get(emojiKey), "grown value read back");
+            }
+        } finally {
+            deleteRecursively(dir);
+        }
+    }
+
+    private static void defaultCacheLimitBoundsLargeValues() throws IOException {
+        Path dir = tempDir();
+        try {
+            long defaultLimit = new LSMEngine.Config().cacheMaxBytes;
+            byte[] hundredKb = new byte[100 * 1024];
+            try (LSMEngine engine = LSMEngine.open(dir)) {
+                for (int i = 0; i < 60; i++) {
+                    engine.put(key(i), hundredKb);
+                }
+                long cachedBytes = extractCacheBytes(engine.stats());
+                assertTrue(cachedBytes <= defaultLimit,
+                        "default cache must stay within " + defaultLimit + " bytes, got " + cachedBytes);
+                assertTrue(cachedBytes > 0, "default cache still holds recent large values");
+            }
+        } finally {
+            deleteRecursively(dir);
+        }
+    }
+
+    private static long extractCacheEntries(String stats) {
+        String cacheSection = stats.split("\\|")[3].trim(); // "cache: N entries / M bytes"
+        return Long.parseLong(cacheSection.split(" ")[1]);
+    }
+
+    private static long extractCacheBytes(String stats) {
+        String cacheSection = stats.split("\\|")[3].trim(); // "cache: N entries / M bytes"
+        return Long.parseLong(cacheSection.split("/")[1].trim().split(" ")[0]);
+    }
+
     private static long extractSSTableBytes(String stats) {
         String[] sections = stats.split("\\|");
         String[] sstableParts = sections[1].split("/");
@@ -474,6 +739,53 @@ public final class EngineTest {
                 reopened.put("b", "2".getBytes(StandardCharsets.UTF_8));
                 reopened.flush();
                 assertArrayEquals("2".getBytes(StandardCharsets.UTF_8), reopened.get("b"), "store usable after empty compaction");
+            }
+        } finally {
+            deleteRecursively(dir);
+        }
+    }
+
+    private static void compactionLeavesNoOldValueOnDisk() throws IOException {
+        Path dir = tempDir();
+        try (LSMEngine engine = LSMEngine.open(dir)) {
+            engine.put("deleted", "value-of-deleted-key".getBytes(StandardCharsets.UTF_8));
+            engine.put("overwritten", "value-before-overwrite".getBytes(StandardCharsets.UTF_8));
+            engine.flush();
+            engine.delete("deleted");
+            engine.put("overwritten", "value-after-overwrite".getBytes(StandardCharsets.UTF_8));
+            engine.put("unflushed", "value-never-flushed".getBytes(StandardCharsets.UTF_8));
+            engine.delete("unflushed");
+            engine.compact();
+
+            // Checked while the store is open: close() writes the memtable too.
+            List<Path> files = new java.util.ArrayList<>(tableFiles(dir));
+            files.add(dir.resolve("wal.log"));
+            StringBuilder disk = new StringBuilder();
+            for (Path file : files) {
+                disk.append(new String(Files.readAllBytes(file), StandardCharsets.ISO_8859_1));
+            }
+            assertTrue(disk.indexOf("value-after-overwrite") >= 0, "the search finds a live value");
+            assertTrue(disk.indexOf("value-of-deleted-key") < 0, "deleted value is gone");
+            assertTrue(disk.indexOf("value-before-overwrite") < 0, "overwritten value is gone");
+            assertTrue(disk.indexOf("value-never-flushed") < 0, "value deleted before any flush is gone");
+        } finally {
+            deleteRecursively(dir);
+        }
+    }
+
+    private static void compactAndCrashWritesTheMemtableFirst() throws IOException {
+        Path dir = tempDir();
+        try {
+            LSMEngine engine = LSMEngine.open(dir);
+            engine.put("k", "v".getBytes(StandardCharsets.UTF_8));
+            engine.flush();
+            engine.delete("k");
+            engine.compactAndCrash(0);
+            // The old table, the one written from the memtable and the merged one.
+            assertEquals(3L, tableCount(dir), "tables left when nothing is deleted");
+
+            try (LSMEngine reopened = LSMEngine.open(dir)) {
+                assertNull(reopened.get("k"), "k stays deleted after reopen");
             }
         } finally {
             deleteRecursively(dir);
@@ -671,7 +983,7 @@ public final class EngineTest {
         }
     }
 
-    private static void tablesNamedInTheComputersDigitsStillLoad() throws IOException {
+    private static void tableNamesAndCommandsDoNotDependOnTheComputersLanguage() throws Exception {
         Locale before = Locale.getDefault();
         Path dir = tempDir();
         try {
@@ -680,15 +992,86 @@ public final class EngineTest {
                 engine.put("k", "v".getBytes(StandardCharsets.UTF_8));
                 engine.flush();
             }
-            String name = tableFiles(dir).get(0).getFileName().toString();
-            assertTrue(!name.matches("sstable-[0-9]+\\.db"),
-                    "the table name uses Marathi digits: " + name);
+            Path table = tableFiles(dir).get(0);
+            String name = table.getFileName().toString();
+            assertTrue(name.equals("sstable-0000000000000001.db"),
+                    "the table name must not depend on the computer's language: " + name);
+
+            // A table already named in Devanagari digits is loaded under its own name.
+            Path other = dir.resolve("sstable-" + devanagariDigits("0000000000000001") + ".db");
+            Files.move(table, other);
             try (LSMEngine reopened = LSMEngine.open(dir)) {
                 assertArrayEquals("v".getBytes(StandardCharsets.UTF_8), reopened.get("k"),
-                        "a table named in Marathi digits is read back");
+                        "a table named in other digits is read back");
+            }
+            assertTrue(Files.exists(other) && !Files.exists(table),
+                    "a table named in other digits is opened under its own name, not renamed");
+
+            Locale.setDefault(Locale.forLanguageTag("tr-TR"));
+            try (LSMEngine engine = LSMEngine.open(dir)) {
+                java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+                java.io.PrintStream out = new java.io.PrintStream(bytes, true, StandardCharsets.UTF_8);
+                assertTrue(!com.sidhvik.flashkv.cli.FlashKV.execute(engine, "EXIT", out),
+                        "EXIT must end the session when the language is Turkish");
             }
         } finally {
             Locale.setDefault(before);
+            deleteRecursively(dir);
+        }
+    }
+
+    private static String devanagariDigits(String ascii) {
+        StringBuilder digits = new StringBuilder();
+        for (char c : ascii.toCharArray()) {
+            digits.append((char) (c - '0' + 0x0966));
+        }
+        return digits.toString();
+    }
+
+    private static void otherDigitsCopyOfAPlainTableIsLeftAlone() throws IOException {
+        Path dir = tempDir();
+        try {
+            try (LSMEngine engine = LSMEngine.open(dir)) {
+                engine.put("k", "v".getBytes(StandardCharsets.UTF_8));
+                engine.flush();
+            }
+            Path plain = tableFiles(dir).get(0);
+            Path other = dir.resolve("sstable-" + devanagariDigits("0000000000000001") + ".db");
+            Files.copy(plain, other);
+            try (LSMEngine reopened = LSMEngine.open(dir)) {
+                assertArrayEquals("v".getBytes(StandardCharsets.UTF_8), reopened.get("k"),
+                        "a store with both names still opens and reads its data");
+                assertTrue(Files.exists(plain) && Files.exists(other),
+                        "the copy under the other name is left alone when the plain name is taken");
+                reopened.delete("k");
+                reopened.flush();
+                reopened.compact();
+            }
+            try (LSMEngine reopened = LSMEngine.open(dir)) {
+                assertTrue(reopened.get("k") == null,
+                        "a key deleted in a store with both names stays deleted after compaction");
+            }
+        } finally {
+            deleteRecursively(dir);
+        }
+    }
+
+    private static void signedTableNameIsOpenedWithoutRenaming() throws IOException {
+        Path dir = tempDir();
+        try {
+            try (LSMEngine engine = LSMEngine.open(dir)) {
+                engine.put("k", "v".getBytes(StandardCharsets.UTF_8));
+                engine.flush();
+            }
+            Path signed = dir.resolve("sstable-+1.db");
+            Files.move(tableFiles(dir).get(0), signed);
+            try (LSMEngine reopened = LSMEngine.open(dir)) {
+                assertArrayEquals("v".getBytes(StandardCharsets.UTF_8), reopened.get("k"),
+                        "a table named with a sign is read back");
+            }
+            assertTrue(Files.exists(signed),
+                    "a table named with a sign is opened under its own name, not renamed");
+        } finally {
             deleteRecursively(dir);
         }
     }
@@ -780,8 +1163,47 @@ public final class EngineTest {
             }
             assertTrue(message != null && message.contains("magic"),
                     "a damaged table still gives an error: " + message);
+            assertTrue(Files.exists(dir.resolve("sstable-0000000000000099.db")),
+                    "a damaged table present at open is never deleted");
         } finally {
             deleteRecursively(dir);
+        }
+    }
+
+    private static void failedNewTableOpenDeletesFile() throws IOException {
+        for (String damage : List.of("bad magic", "negative index size", "oversized index")) {
+            Path dir = tempDir();
+            try {
+                Path damaged = dir.resolve("sstable-0000000000000001.db");
+                byte[] bytes = switch (damage) {
+                    case "bad magic" -> damagedTable(true);
+                    case "negative index size" -> damagedTable(false);
+                    default -> damagedTable(com.sidhvik.flashkv.sstable.SSTableWriter.MAGIC, Integer.MAX_VALUE);
+                };
+                Files.write(damaged, bytes);
+
+                Throwable caught = null;
+                try (com.sidhvik.flashkv.sstable.SSTableReader ignored = LSMEngine.openNewTable(damaged, 1)) {
+                    // must not get here
+                } catch (Throwable e) {
+                    caught = e;
+                }
+                assertNotNull(caught, "openNewTable must rethrow for " + damage);
+                switch (damage) {
+                    case "bad magic" -> assertTrue(caught instanceof IOException
+                                    && caught.getMessage() != null
+                                    && caught.getMessage().contains("magic"),
+                            "original IOException preserved for " + damage + ", got: " + caught);
+                    case "negative index size" -> assertTrue(caught instanceof RuntimeException,
+                            "original RuntimeException preserved for " + damage + ", got: " + caught);
+                    default -> assertTrue(caught instanceof OutOfMemoryError,
+                            "original OutOfMemoryError preserved for " + damage + ", got: " + caught);
+                }
+                assertTrue(!Files.exists(damaged),
+                        "new table file must be deleted when opening fails for " + damage);
+            } finally {
+                deleteRecursively(dir);
+            }
         }
     }
 
@@ -810,13 +1232,17 @@ public final class EngineTest {
 
     /** A table footer pointing at an index that fails to read. */
     private static byte[] damagedTable(boolean badMagic) throws IOException {
+        return damagedTable(badMagic ? 0 : com.sidhvik.flashkv.sstable.SSTableWriter.MAGIC, -1);
+    }
+
+    private static byte[] damagedTable(int magic, int indexSize) throws IOException {
         java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
         java.io.DataOutputStream out = new java.io.DataOutputStream(bytes);
-        out.writeInt(-1);           // index size
+        out.writeInt(indexSize);    // index size
         out.writeLong(0);           // index offset
         out.writeLong(4);           // bloom offset
         out.writeInt(0);            // entry count
-        out.writeInt(badMagic ? 0 : com.sidhvik.flashkv.sstable.SSTableWriter.MAGIC);
+        out.writeInt(magic);
         out.flush();
         return bytes.toByteArray();
     }
@@ -868,8 +1294,8 @@ public final class EngineTest {
             assertInvalidConfig(config, "compactionThreshold must be at least 1: " + value);
 
             config = new LSMEngine.Config();
-            config.cacheCapacity = value;
-            assertInvalidConfig(config, "cacheCapacity must be at least 1: " + value);
+            config.cacheMaxBytes = value;
+            assertInvalidConfig(config, "cacheMaxBytes must be at least 1: " + value);
         }
         LSMEngine.Config config = new LSMEngine.Config();
         config.walFlushBytes = -1;
@@ -896,7 +1322,7 @@ public final class EngineTest {
         LSMEngine.Config config = new LSMEngine.Config();
         config.memtableFlushBytes = 1;
         config.compactionThreshold = 1;
-        config.cacheCapacity = 1;
+        config.cacheMaxBytes = 1;
         config.walFlushBytes = 0;
 
         Path dir = tempDir();
@@ -907,6 +1333,52 @@ public final class EngineTest {
             assertArrayEquals(value(1), engine.get("a"), "first value survives eviction and compaction");
         } finally {
             deleteRecursively(dir);
+        }
+    }
+
+    private static void changingConfigAfterOpenDoesNotAffectStore() throws IOException {
+        LSMEngine.Config config = new LSMEngine.Config();
+        config.memtableFlushBytes = 10_000;
+        config.walFlushBytes = 40_000;
+        config.compactionThreshold = 4;
+
+        Path dir = tempDir();
+        try (LSMEngine engine = LSMEngine.open(dir, config)) {
+            config.memtableFlushBytes = 1;
+            config.walFlushBytes = 1;
+            config.compactionThreshold = 1;
+
+            engine.put("a", value(10));
+            engine.flush();
+            engine.put("b", value(10));
+            engine.flush();
+            assertEquals(2L, tableCount(dir), "post-open config changes must not trigger compaction");
+        } finally {
+            deleteRecursively(dir);
+        }
+    }
+
+    private static void configCopyCopiesAllFields() {
+        LSMEngine.Config config = new LSMEngine.Config();
+        try {
+            for (var field : LSMEngine.Config.class.getFields()) {
+                Class<?> type = field.getType();
+                if (type == long.class) {
+                    field.setLong(config, field.getLong(config) + 7L);
+                } else if (type == int.class) {
+                    field.setInt(config, field.getInt(config) + 3);
+                } else if (type == boolean.class) {
+                    field.setBoolean(config, !field.getBoolean(config));
+                } else {
+                    throw new AssertionError("Unsupported Config field type: " + type.getName());
+                }
+            }
+            LSMEngine.Config copy = config.copy();
+            for (var field : LSMEngine.Config.class.getFields()) {
+                assertEquals(field.get(config), field.get(copy), "copied field " + field.getName());
+            }
+        } catch (IllegalAccessException e) {
+            throw new AssertionError(e);
         }
     }
 
@@ -1078,6 +1550,54 @@ public final class EngineTest {
         }
     }
 
+
+    private static void keysUseStringOrderAcrossCompaction() throws IOException {
+        Path dir = tempDir();
+        var expected = new java.util.TreeMap<String, byte[]>();
+        var prefixes = List.of("\uD83D\uDE00", "\uFF01");
+        try {
+            try (LSMEngine engine = LSMEngine.open(dir)) {
+                for (int table = 0; table < 2; table++) {
+                    for (String prefix : prefixes) {
+                        for (int i = table; i < 40; i += 2) {
+                            String key = prefix + i;
+                            byte[] value = key.getBytes(StandardCharsets.UTF_8);
+                            engine.put(key, value);
+                            expected.put(key, value);
+                        }
+                    }
+                    engine.flush();
+                }
+            }
+            for (int pass = 0; pass < 2; pass++) {
+                try (LSMEngine engine = LSMEngine.open(dir)) {
+                    for (String prefix : prefixes) {
+                        for (String suffix : List.of("0", "1", "40")) {
+                            String key = prefix + suffix;
+                            byte[] value = ("updated" + pass + key).getBytes(StandardCharsets.UTF_8);
+                            engine.put(key, value);
+                            expected.put(key, value);
+                        }
+                    }
+                    for (var entry : expected.entrySet()) {
+                        assertArrayEquals(entry.getValue(), engine.get(entry.getKey()),
+                                "get in String order: " + entry.getKey());
+                    }
+                    for (String prefix : List.of("", prefixes.get(0), prefixes.get(1))) {
+                        var keys = expected.keySet().stream().filter(k -> k.startsWith(prefix)).toList();
+                        var actual = engine.scan(keys.getFirst(), keys.getLast()).stream()
+                                .map(Entry::key).toList();
+                        assertTrue(keys.equals(actual), "wrong scan order for prefix [" + prefix + "]");
+                    }
+                    if (pass == 0) {
+                        engine.compact();
+                    }
+                }
+            }
+        } finally {
+            deleteRecursively(dir);
+        }
+    }
 
     private static void repeatedOverwritesKeepWalBounded() throws IOException {
 

@@ -24,8 +24,9 @@ import java.util.NoSuchElementException;
  * (the data block stays on disk). A point lookup is:
  *
  *   1. Bloom filter check — O(k), rejects ~99% of absent keys with no I/O.
- *   2. Binary search of the sparse index — O(log(n / SPARSE_EVERY)).
- *   3. One block read + linear scan of at most SPARSE_EVERY entries.
+ *   2. Binary search of the sparse index — O(log(number of blocks)).
+ *   3. One block read + linear scan of at most SPARSE_EVERY entries. New tables
+ *      also finish a block once its encoded size reaches 4 KiB.
  */
 public final class SSTableReader implements Closeable {
 
@@ -69,14 +70,18 @@ public final class SSTableReader implements Closeable {
             }
 
             file.seek(indexOffset);
-            int indexSize = file.readInt();
+            byte[] indexBytes = new byte[(int) (bloomOffset - indexOffset)];
+            file.readFully(indexBytes);
+            DataInputStream index = new DataInputStream(new ByteArrayInputStream(indexBytes));
+
+            int indexSize = index.readInt();
             String[] indexKeys = new String[indexSize];
             long[] indexOffsets = new long[indexSize];
             for (int i = 0; i < indexSize; i++) {
-                byte[] keyBytes = new byte[file.readInt()];
-                file.readFully(keyBytes);
+                byte[] keyBytes = new byte[index.readInt()];
+                index.readFully(keyBytes);
                 indexKeys[i] = new String(keyBytes, StandardCharsets.UTF_8);
-                indexOffsets[i] = file.readLong();
+                indexOffsets[i] = index.readLong();
             }
 
             file.seek(bloomOffset);
@@ -214,9 +219,15 @@ public final class SSTableReader implements Closeable {
             this.dataEnd = dataEnd;
             this.toInclusive = toInclusive;
             this.in = new DataInputStream(new BufferedInputStream(new FileInputStream(path.toFile())));
-            in.skipNBytes(startOffset);
-            this.position = startOffset;
-            advance(fromInclusive);
+            try {
+                in.skipNBytes(startOffset);
+                this.position = startOffset;
+                advance(fromInclusive);
+            } catch (Throwable e) {
+                // The caller never gets this iterator, so nobody else can close it.
+                close();
+                throw e;
+            }
         }
 
         private void advance(String fromInclusive) throws IOException {
@@ -259,7 +270,11 @@ public final class SSTableReader implements Closeable {
             try {
                 advance(null);
             } catch (IOException e) {
+                close();
                 throw new UncheckedIOException(e);
+            } catch (Throwable e) {
+                close();
+                throw e;
             }
             return current;
         }

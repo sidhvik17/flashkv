@@ -2,12 +2,13 @@ package com.sidhvik.flashkv.cache;
 
 import java.util.HashMap;
 import java.util.Map;
+import java.util.function.ToLongBiFunction;
 
 /**
  * Hand-rolled LRU cache: HashMap for O(1) lookup plus an intrusive doubly
  * linked list (with sentinel head/tail) for O(1) recency updates and
- * eviction. Serves as the engine's read cache so hot keys never touch the
- * memtable or disk.
+ * eviction. Entries are bounded by total weight (bytes in the engine),
+ * with O(1) amortized put and O(1) get/remove.
  *
  * Not thread-safe on its own; the engine serializes access.
  */
@@ -16,20 +17,33 @@ public final class LRUCache<K, V> {
     private static final class Node<K, V> {
         K key;
         V value;
+        long weight;
         Node<K, V> prev;
         Node<K, V> next;
     }
 
-    private final int capacity;
+    private final long maxWeight;
+    private final ToLongBiFunction<K, V> weigher;
     private final Map<K, Node<K, V>> map = new HashMap<>();
     private final Node<K, V> head = new Node<>();
     private final Node<K, V> tail = new Node<>();
+    private long currentWeight = 0;
 
-    public LRUCache(int capacity) {
-        if (capacity <= 0) {
-            throw new IllegalArgumentException("capacity must be positive: " + capacity);
+    /** Creates an entry-count bounded cache where every entry has weight 1. */
+    public LRUCache(long maxEntries) {
+        this(maxEntries, (key, value) -> 1L);
+    }
+
+    /** Creates a weight-bounded cache using {@code weigher} to measure each entry. */
+    public LRUCache(long maxWeight, ToLongBiFunction<K, V> weigher) {
+        if (maxWeight <= 0) {
+            throw new IllegalArgumentException("maxWeight must be positive: " + maxWeight);
         }
-        this.capacity = capacity;
+        if (weigher == null) {
+            throw new IllegalArgumentException("weigher must be non-null");
+        }
+        this.maxWeight = maxWeight;
+        this.weigher = weigher;
         head.next = tail;
         tail.prev = head;
     }
@@ -44,33 +58,61 @@ public final class LRUCache<K, V> {
     }
 
     public void put(K key, V value) {
-        Node<K, V> node = map.get(key);
-        if (node != null) {
-            node.value = value;
-            moveToFront(node);
+        long weight = weigh(key, value);
+        if (weight > maxWeight) {
+            // Drop any stale entry for this key so callers never read an old value.
+            remove(key);
             return;
         }
-        node = new Node<>();
-        node.key = key;
-        node.value = value;
-        map.put(key, node);
-        insertAfterHead(node);
-        if (map.size() > capacity) {
+
+        Node<K, V> node = map.get(key);
+        if (node != null) {
+            currentWeight -= node.weight;
+            node.value = value;
+            node.weight = weight;
+            moveToFront(node);
+        } else {
+            node = new Node<>();
+            node.key = key;
+            node.value = value;
+            node.weight = weight;
+            map.put(key, node);
+            insertAfterHead(node);
+        }
+
+        // Subtract before comparing to avoid long overflow when maxWeight is near Long.MAX_VALUE.
+        // The newly inserted/updated node sits at the head with weight <= maxWeight, so it is never evicted.
+        while (weight > maxWeight - currentWeight) {
             Node<K, V> lru = tail.prev;
             unlink(lru);
             map.remove(lru.key);
+            currentWeight -= lru.weight;
         }
+        currentWeight += weight;
     }
 
     public void remove(K key) {
         Node<K, V> node = map.remove(key);
         if (node != null) {
             unlink(node);
+            currentWeight -= node.weight;
         }
     }
 
     public int size() {
         return map.size();
+    }
+
+    public long weight() {
+        return currentWeight;
+    }
+
+    private long weigh(K key, V value) {
+        long weight = weigher.applyAsLong(key, value);
+        if (weight < 0) {
+            throw new IllegalArgumentException("weight must be non-negative: " + weight);
+        }
+        return weight;
     }
 
     private void moveToFront(Node<K, V> node) {
