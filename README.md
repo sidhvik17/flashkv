@@ -129,7 +129,7 @@ scan a z
 user:1 = Sidhvik
 (1 entries)
 stats
-memtable: 1 entries / 77 bytes | sstables: 0 (0 entries) / 0 bytes | wal: 29 bytes | cache: 1 entries
+memtable: 1 entries / 77 bytes | sstables: 0 (0 entries) / 0 bytes | wal: 29 bytes | cache: 1 entries / 163 bytes
 exit
 bye
 ```
