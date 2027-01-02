@@ -63,8 +63,10 @@ public final class WriteAheadLog implements Closeable {
         byte[] keyBytes = key.getBytes(StandardCharsets.UTF_8);
         long payloadSize = 2L * Integer.BYTES + keyBytes.length + (value == null ? 0 : value.length);
         if (payloadSize > MAX_SANE_RECORD_BYTES) {
-            throw new IllegalArgumentException("WAL payload exceeds the limit of "
-                    + MAX_SANE_RECORD_BYTES + " bytes");
+            throw new IllegalArgumentException("key and value have "
+                    + (payloadSize - 2L * Integer.BYTES)
+                    + " bytes together, the limit is "
+                    + (MAX_SANE_RECORD_BYTES - 2 * Integer.BYTES));
         }
 
         ByteArrayOutputStream payloadBuffer = new ByteArrayOutputStream((int) payloadSize);

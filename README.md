@@ -72,6 +72,8 @@ Every write the engine ever performs is sequential. That is why Cassandra can in
 
 Known limits:
 
+- A UTF-8 encoded key and its value may have at most 67,108,856 bytes together. A delete has no value, so its key alone may have that many bytes. Larger inputs are rejected with `IllegalArgumentException`.
+
 - By default each WAL write is flushed to the OS. A killed process keeps its writes, but a power cut can lose recent changes. Set `config.syncOnWrite = true` before opening the store to wait for `FileDescriptor.sync()` on each `put` and `delete`. In this mode FlashKV syncs the store directory once per WAL open, including creation, rotation and reopening an existing log that may have been created with sync disabled. Windows skips directory sync, as for SSTables.
 - For power-loss durability, use an existing, durable store directory. FlashKV does not sync ancestors of a newly created store directory.
 - In either mode, a failed WAL write or sync can leave the last mutation on disk and block further writes. Resolve the storage error and call `engine.flush()` to resume writing. This replaces the failed log even if the first write failed and the memtable is empty. Verify the data before retrying a failed operation.

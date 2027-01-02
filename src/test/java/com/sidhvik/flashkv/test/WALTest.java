@@ -100,7 +100,8 @@ public final class WALTest {
                     wal.append("€", value);
                     throw new AssertionError("accepted a payload one byte over the limit");
                 } catch (IllegalArgumentException e) {
-                    assertTrue(e.getMessage().contains(String.valueOf(limit)), "error names the limit");
+                    assertTrue(e.getMessage().contains("67108857"), "error names the combined size");
+                    assertTrue(e.getMessage().contains("67108856"), "error names the limit");
                 }
                 assertEquals(before, Files.size(path), "rejected append writes nothing");
                 wal.append("later", new byte[]{1});
