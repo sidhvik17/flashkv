@@ -1,11 +1,14 @@
 package com.sidhvik.flashkv.test;
 
+import com.sidhvik.flashkv.compaction.Compactor;
 import com.sidhvik.flashkv.core.Entry;
 import com.sidhvik.flashkv.core.SearchResult;
 import com.sidhvik.flashkv.engine.LSMEngine;
 import com.sidhvik.flashkv.sstable.SSTableReader;
 import com.sidhvik.flashkv.sstable.SSTableWriter;
 
+import java.io.ByteArrayInputStream;
+import java.io.DataInputStream;
 import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.nio.charset.StandardCharsets;
@@ -22,6 +25,7 @@ public final class SSTableTest {
     private static final int ENTRIES = 5_000;
 
     public static void run() throws IOException {
+        overReadDetection();
         findsKeysAtBlockEdges();
         Path path = Files.createTempFile("flashkv-sstable", ".db");
 
@@ -80,6 +84,7 @@ public final class SSTableTest {
 
         damagedTableIsClosedByIterators();
         damagedTableIsClosedByScanAndCompact();
+        overReadDetection();
     }
 
     /** An EOFException, a RuntimeException and an OutOfMemoryError. */
@@ -213,7 +218,169 @@ public final class SSTableTest {
     private static byte[] value(int n) {
         return ("value-" + n).getBytes(StandardCharsets.UTF_8);
     }
-    
+
+    /**
+     * Tests that reads only access the necessary parts of the table file.
+     * The test opens the reader (loading index and bloom filter into memory),
+     * then destroys the parts of the file that must not be read.
+     * A correct implementation stops at block boundaries and never reads corrupted bytes.
+     */
+    private static void overReadDetection() throws IOException {
+        // Use even numbers: entry n has key key(2*n). Odd numbers are missing keys between.
+        // Keys like "key-00000320" (12 bytes) + 10-byte values = ~30 bytes per entry.
+        // Index has an entry for every 16th key (SPARSE_EVERY = 16).
+        
+        final int KEYS_PER_TABLE = 10_000;
+        final int BLOCK_SIZE = SSTableWriter.SPARSE_EVERY; // 16
+        
+        // --- Part 1: Single table, destroy everything except one block ---
+        Path path1 = Files.createTempFile("flashkv-overread1", ".db");
+        try {
+            List<Entry> entries1 = new ArrayList<>();
+            for (int i = 0; i < KEYS_PER_TABLE; i++) {
+                entries1.add(new Entry(key(2 * i), value(i)));
+            }
+            SSTableWriter.write(path1, entries1.iterator(), entries1.size());
+
+            // Read index offsets from file before corrupting
+            long[] indexOffsets = readIndexOffsets(path1);
+            long dataEnd = readDataEnd(path1);
+            
+            // Open reader - this loads index and bloom filter into memory
+            try (SSTableReader reader = SSTableReader.open(path1, 1)) {
+                // Pick a middle block (e.g., block 100, entries 1600-1615)
+                int blockIndex = 100;
+                int blockStartEntry = blockIndex * BLOCK_SIZE;
+                int blockEndEntry = blockStartEntry + BLOCK_SIZE - 1;
+                
+                long blockStartOffset = indexOffsets[blockIndex];
+                long nextBlockStartOffset = blockIndex + 1 < indexOffsets.length 
+                    ? indexOffsets[blockIndex + 1] 
+                    : dataEnd;
+                
+                // Preserve the block + first entry of next block (scan reads one extra entry)
+                long preserveEnd = nextBlockStartOffset + 100;
+                if (preserveEnd > dataEnd) preserveEnd = dataEnd;
+                
+                // Now corrupt the file: destroy everything before this block and after the preserved region
+                // but keep the block and one extra entry intact
+                corruptFileExceptBlock(path1, blockStartOffset, preserveEnd);
+                
+                // Now test: get should find every key in the block
+                for (int i = blockStartEntry; i <= blockEndEntry; i++) {
+                    SearchResult result = reader.get(key(2 * i));
+                    assertEquals(SearchResult.Kind.FOUND, result.kind(), "get key " + key(2 * i));
+                    assertArrayEquals(value(i), result.value(), "value for " + key(2 * i));
+                }
+                
+                // Scan from first to 15th key of the block should work
+                // (A scan reads one entry more to see that the range is over)
+                String fromKey = key(2 * blockStartEntry);
+                String toKey = key(2 * (blockStartEntry + BLOCK_SIZE - 1));
+                int scanCount = 0;
+                try (SSTableReader.DataIterator it = reader.rangeIterator(fromKey, toKey)) {
+                    while (it.hasNext()) {
+                        it.next();
+                        scanCount++;
+                    }
+                }
+                assertEquals(BLOCK_SIZE, scanCount, "scan over block");
+            }
+        } finally {
+            Files.deleteIfExists(path1);
+        }
+
+        // --- Part 2: Merge two tables, destroy all entries, test bloom filter ---
+        Path path2a = Files.createTempFile("flashkv-overread2a", ".db");
+        Path path2b = Files.createTempFile("flashkv-overread2b", ".db");
+        Path mergedPath = Files.createTempFile("flashkv-overread-merged", ".db");
+        try {
+            // Table A: even numbers 0, 2, 4, ..., 1998 (1000 keys)
+            List<Entry> entriesA = new ArrayList<>();
+            for (int i = 0; i < 1000; i++) {
+                entriesA.add(new Entry(key(2 * i), value(i)));
+            }
+            SSTableWriter.write(path2a, entriesA.iterator(), entriesA.size());
+
+            // Table B: even numbers 2000, 2002, ..., 3998 (1000 keys, no overlap with A)
+            List<Entry> entriesB = new ArrayList<>();
+            for (int i = 1000; i < 2000; i++) {
+                entriesB.add(new Entry(key(2 * i), value(i)));
+            }
+            SSTableWriter.write(path2b, entriesB.iterator(), entriesB.size());
+
+            // Merge them
+            try (SSTableReader readerA = SSTableReader.open(path2a, 1);
+                 SSTableReader readerB = SSTableReader.open(path2b, 1)) {
+                Compactor.compact(List.of(readerB, readerA), mergedPath); // newest first
+            }
+
+            // Open merged table
+            try (SSTableReader merged = SSTableReader.open(mergedPath, 1)) {
+                // Get dataEnd before corrupting
+                long mergedDataEnd = readDataEnd(mergedPath);
+                
+                // Destroy ALL data entries (keep index, bloom, footer intact)
+                destroyAllDataEntries(mergedPath, mergedDataEnd);
+                
+                // Now test get for 2000 missing keys (odd numbers: 1, 3, 5, ..., 3999)
+                // These keys were never in either table
+                int failCount = 0;
+                for (int i = 0; i < 2000; i++) {
+                    // Missing odd keys: 1, 3, 5, ..., 3999 (2000 keys)
+                    String missingKey = key(2 * i + 1);
+                    try {
+                        SearchResult result = merged.get(missingKey);
+                        if (result.kind() != SearchResult.Kind.NOT_FOUND) {
+                            failCount++;
+                        }
+                    } catch (NegativeArraySizeException | IOException e) {
+                        // Bloom filter false positive: get tried to read corrupted data
+                        failCount++;
+                    }
+                }
+                
+                // Fewer than 100 may fail because bloom filter has false positives
+                assertTrue(failCount < 100, "bloom filter false positives: " + failCount + " (expected < 100)");
+            }
+        } finally {
+            Files.deleteIfExists(path2a);
+            Files.deleteIfExists(path2b);
+            Files.deleteIfExists(mergedPath);
+        }
+    }
+
+    // Helper methods for the test
+    private static long readDataEnd(Path path) throws IOException {
+        try (RandomAccessFile file = new RandomAccessFile(path.toFile(), "r")) {
+            long length = file.length();
+            file.seek(length - 24); // footer is 24 bytes
+            return file.readLong(); // indexOffset = dataEnd
+        }
+    }
+
+    private static long[] readIndexOffsets(Path path) throws IOException {
+        try (RandomAccessFile file = new RandomAccessFile(path.toFile(), "r")) {
+            long length = file.length();
+            file.seek(length - 24);
+            long indexOffset = file.readLong();
+            long bloomOffset = file.readLong();
+            file.seek(indexOffset);
+            int indexSizeBytes = (int) (bloomOffset - indexOffset);
+            byte[] indexBytes = new byte[indexSizeBytes];
+            file.readFully(indexBytes);
+            DataInputStream index = new DataInputStream(new ByteArrayInputStream(indexBytes));
+            int indexSize = index.readInt();
+            long[] indexOffsets = new long[indexSize];
+            for (int i = 0; i < indexSize; i++) {
+                int keyLen = index.readInt();
+                index.skipBytes(keyLen);
+                indexOffsets[i] = index.readLong();
+            }
+            return indexOffsets;
+        }
+    }
+
     private static void findsKeysAtBlockEdges() throws IOException {
         Path path = Files.createTempFile("flashkv-index", ".db");
         int count = 200_000;
@@ -233,6 +400,50 @@ public final class SSTableTest {
             }
         } finally {
             Files.delete(path);
+        }
+    }
+
+    private static void corruptFileExceptBlock(Path path, long blockStart, long blockEnd) throws IOException {
+        try (RandomAccessFile file = new RandomAccessFile(path.toFile(), "rw")) {
+            long fileLength = file.length();
+            long footerStart = fileLength - 24; // footer is 24 bytes
+            
+            // Corrupt before the block (from start of data to blockStart)
+            if (blockStart > 0) {
+                file.seek(0);
+                byte[] garbage = new byte[(int) blockStart];
+                for (int i = 0; i < garbage.length; i++) {
+                    garbage[i] = (byte) 0xFF; // -1 as byte
+                }
+                file.write(garbage);
+            }
+            
+            // Corrupt after the block (from blockEnd to footer)
+            if (blockEnd < footerStart) {
+                file.seek(blockEnd);
+                byte[] garbage = new byte[(int) (footerStart - blockEnd)];
+                for (int i = 0; i < garbage.length; i++) {
+                    garbage[i] = (byte) 0xFF;
+                }
+                file.write(garbage);
+            }
+        }
+    }
+
+    private static void destroyAllDataEntries(Path path, long dataEnd) throws IOException {
+        try (RandomAccessFile file = new RandomAccessFile(path.toFile(), "rw")) {
+            long fileLength = file.length();
+            long footerStart = fileLength - 24;
+            
+            // Corrupt all data entries (from 0 to dataEnd)
+            if (dataEnd > 0 && dataEnd < footerStart) {
+                file.seek(0);
+                byte[] garbage = new byte[(int) dataEnd];
+                for (int i = 0; i < garbage.length; i++) {
+                    garbage[i] = (byte) 0xFF;
+                }
+                file.write(garbage);
+            }
         }
     }
 
