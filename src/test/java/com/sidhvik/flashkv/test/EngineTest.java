@@ -60,6 +60,8 @@ public final class EngineTest {
         compactionLeavesNoOldValueOnDisk();
         compactAndCrashWritesTheMemtableFirst();
         compactingCleanSingleTableLeavesItAlone();
+        backupCapturesOneCompleteTable();
+        backupDuringWritesHasNoGaps();
         scanMergesAllLayers();
         directoryLockRejectsSecondEngine();
         failedCloseReleasesLockAndRecoversData();
@@ -984,6 +986,112 @@ public final class EngineTest {
             assertArrayEquals("1".getBytes(StandardCharsets.UTF_8), engine.get("a"), "data intact");
         } finally {
             deleteRecursively(dir);
+        }
+    }
+
+    private static void backupCapturesOneCompleteTable() throws IOException {
+        Path dir = tempDir();
+        Path backup = tempDir();
+        Path emptyBackup = tempDir();
+        Path emptySource = tempDir();
+        Path occupied = tempDir();
+        try {
+            LSMEngine engine = LSMEngine.open(dir);
+            try {
+                engine.put("keep", "old".getBytes(StandardCharsets.UTF_8));
+                engine.put("gone", "old".getBytes(StandardCharsets.UTF_8));
+                engine.flush();
+                engine.put("keep", "new".getBytes(StandardCharsets.UTF_8));
+                engine.delete("gone");
+                engine.put("memory", "only".getBytes(StandardCharsets.UTF_8));
+                engine.backup(backup);
+                assertEquals(1L, tableCount(backup), "backup publishes one complete table");
+
+                Files.writeString(occupied.resolve("sentinel"), "untouched");
+                try {
+                    engine.backup(occupied);
+                    throw new AssertionError("nonempty backup folder should be refused");
+                } catch (IOException expected) {
+                    assertEquals("untouched", Files.readString(occupied.resolve("sentinel")), "occupied folder unchanged");
+                    try (Stream<Path> contents = Files.list(occupied)) {
+                        assertEquals(1L, contents.count(), "no file added to occupied folder");
+                    }
+                }
+
+                engine.put("keep", "later".getBytes(StandardCharsets.UTF_8));
+                engine.delete("memory");
+            } finally {
+                engine.close();
+            }
+            try (LSMEngine copy = LSMEngine.open(backup); LSMEngine original = LSMEngine.open(dir)) {
+                assertArrayEquals("new".getBytes(StandardCharsets.UTF_8), copy.get("keep"), "backup has overwrite");
+                assertNull(copy.get("gone"), "backup has delete");
+                assertArrayEquals("only".getBytes(StandardCharsets.UTF_8), copy.get("memory"), "backup has memory write");
+                assertArrayEquals("later".getBytes(StandardCharsets.UTF_8), original.get("keep"), "original changed later");
+                assertNull(original.get("memory"), "original later delete");
+            }
+            try (LSMEngine empty = LSMEngine.open(emptySource)) {
+                empty.backup(emptyBackup);
+            }
+            assertEquals(1L, tableCount(emptyBackup), "empty store backup still has one table");
+            try (LSMEngine emptyCopy = LSMEngine.open(emptyBackup)) {
+                assertNull(emptyCopy.get("missing"), "empty backup opens");
+            }
+            try {
+                engine.backup(occupied.resolve("closed backup"));
+                throw new AssertionError("closed store backup should be refused");
+            } catch (IllegalStateException expected) {
+                assertTrue(!Files.exists(occupied.resolve("closed backup")), "closed backup creates no folder");
+            }
+        } finally {
+            deleteRecursively(dir);
+            deleteRecursively(backup);
+            deleteRecursively(emptyBackup);
+            deleteRecursively(emptySource);
+            deleteRecursively(occupied);
+        }
+    }
+
+    private static void backupDuringWritesHasNoGaps() throws Exception {
+        Path dir = tempDir();
+        Path backup = tempDir();
+        AtomicReference<Throwable> writerFailure = new AtomicReference<>();
+        CountDownLatch firstHundred = new CountDownLatch(1);
+        try {
+            try (LSMEngine engine = LSMEngine.open(dir)) {
+                Thread writer = new Thread(() -> {
+                    try {
+                        for (int i = 0; i < 5000; i++) {
+                            engine.put(key(i), value(i));
+                            if (i == 100) firstHundred.countDown();
+                        }
+                    } catch (Throwable failure) {
+                        writerFailure.set(failure);
+                        firstHundred.countDown();
+                    }
+                });
+                writer.start();
+                firstHundred.await();
+                engine.backup(backup);
+                writer.join();
+                assertNull(writerFailure.get(), "writer completed without exception");
+            }
+            try (LSMEngine copy = LSMEngine.open(backup); LSMEngine original = LSMEngine.open(dir)) {
+                boolean missing = false;
+                for (int i = 0; i < 5000; i++) {
+                    assertArrayEquals(value(i), original.get(key(i)), "original has every write " + i);
+                    byte[] copied = copy.get(key(i));
+                    if (i <= 100) assertArrayEquals(value(i), copied, "backup includes first 101 writes");
+                    if (copied == null) missing = true;
+                    else {
+                        assertTrue(!missing, "backup has no gap before " + i);
+                        assertArrayEquals(value(i), copied, "backup value " + i);
+                    }
+                }
+            }
+        } finally {
+            deleteRecursively(dir);
+            deleteRecursively(backup);
         }
     }
 

@@ -33,6 +33,7 @@ public final class FlashKV {
               stats              - Show database statistics
               flush              - Flush memtable
               compact            - Compact storage
+              backup <folder>    - Back up the open store
               help               - Show available commands
               exit / quit        - Exit FlashKV
               Keys containing spaces must be enclosed in double quotes.
@@ -225,6 +226,14 @@ public final class FlashKV {
             }
             case "compact" -> {
                 engine.compact();
+                out.println("ok");
+            }
+            case "backup" -> {
+                if (parts.length < 2 || parts[1].isBlank()) {
+                    out.println("Usage: backup <folder>");
+                    break;
+                }
+                engine.backup(Path.of(parts[1]));
                 out.println("ok");
             }
             case "help" -> out.println(HELP_MESSAGE);

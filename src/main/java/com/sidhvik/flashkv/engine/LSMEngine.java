@@ -255,6 +255,25 @@ public final class LSMEngine implements KVStore {
     }
 
     /**
+     * Writes a point-in-time copy of this open store as one complete SSTable.
+     * Other operations wait while the backup is made. The destination must be empty;
+     * the table writer publishes its final name only after the full file is synced.
+     *
+     * @throws IOException if the destination is not empty or the backup cannot be written
+     */
+    public synchronized void backup(Path folder) throws IOException {
+        requireOpen();
+        Files.createDirectories(folder);
+        try (DirectoryStream<Path> contents = Files.newDirectoryStream(folder)) {
+            if (contents.iterator().hasNext()) {
+                throw new IOException("Backup folder is not empty: " + folder);
+            }
+        }
+        flushMemtable();
+        Compactor.compact(sstables, folder.resolve("sstable-0000000000000001.db"));
+    }
+
+    /**
      * Force a full compaction regardless of table count. The memtable is flushed to an
      * SSTable first, so unflushed deletes and overwrites are compacted too.
      */
