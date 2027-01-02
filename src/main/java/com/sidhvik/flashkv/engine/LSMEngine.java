@@ -13,14 +13,17 @@ import com.sidhvik.flashkv.sstable.SSTableWriter;
 import com.sidhvik.flashkv.wal.WriteAheadLog;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.Deque;
 import java.util.List;
 import java.util.Locale;
 import java.util.function.UnaryOperator;
@@ -93,6 +96,8 @@ public final class LSMEngine implements KVStore {
     private final LRUCache<String, byte[]> cache;
     /** Newest table first — read order and shadowing order. */
     private final List<SSTableReader> sstables = new ArrayList<>();
+    /** Oldest first. Owned by the compaction worker until it stops. */
+    private final Deque<Path> pendingDeletes = new ArrayDeque<>();
     private SkipListMemtable memtable = new SkipListMemtable();
     private WriteAheadLog wal;
     private Path walPath;
@@ -102,9 +107,21 @@ public final class LSMEngine implements KVStore {
     private Pending pending;
     private boolean flushing;
 
-    private record Compaction(List<SSTableReader> inputs, long sequence, boolean forced) {}
+    private static final class Compaction {
+        final List<SSTableReader> inputs;
+        final long sequence;
+        final boolean forced;
+        IOException failure;
+
+        Compaction(List<SSTableReader> inputs, long sequence, boolean forced) {
+            this.inputs = inputs;
+            this.sequence = sequence;
+            this.forced = forced;
+        }
+    }
     private Compaction compaction;
     private boolean compactionDue;
+    private IOException automaticCompactionFailure;
     private boolean autoCompact = true;
 
     @FunctionalInterface
@@ -118,6 +135,7 @@ public final class LSMEngine implements KVStore {
     private boolean stopping;
     private int workers;
     private Throwable backgroundFailure;
+    private Path damagedLog;
     private FileChannel lockChannel;
     private FileLock dirLock;
     private long nextSequence = 1;
@@ -178,6 +196,11 @@ public final class LSMEngine implements KVStore {
             throw e;
         }
         return engine;
+    }
+
+    /** Returns the newest damaged log copy made during this open, or null. */
+    public synchronized Path damagedLog() {
+        return damagedLog;
     }
 
     private static void requirePositive(String setting, long value) {
@@ -296,6 +319,8 @@ public final class LSMEngine implements KVStore {
                 Entry entry = merged.next();
                 results.add(copyEntry(entry));
             }
+        } catch (UncheckedIOException e) {
+            throw e.getCause();
         } finally {
             MergedIterator.closeSources(sources);
         }
@@ -311,6 +336,9 @@ public final class LSMEngine implements KVStore {
     /**
      * Force a full compaction regardless of table count. The memtable is flushed to an
      * SSTable first, so unflushed deletes and overwrites are compacted too.
+     *
+     * @throws IOException also when an old table file still cannot be deleted, because
+     *         its old values are then still on disk
      */
     public synchronized void compact() throws IOException {
         requireOpen();
@@ -319,12 +347,20 @@ public final class LSMEngine implements KVStore {
             awaitChange();
             requireOpen();
         }
-        if (!sstables.isEmpty()) {
+        if (automaticCompactionFailure != null) {
+            IOException failure = automaticCompactionFailure;
+            automaticCompactionFailure = null;
+            throw failure;
+        }
+        if (!sstables.isEmpty() || !pendingDeletes.isEmpty()) {
             startCompaction(true);
             Compaction requested = compaction;
             while (compaction == requested) {
                 awaitChange();
                 requireOpen();
+            }
+            if (requested.failure != null) {
+                throw requested.failure;
             }
         }
     }
@@ -364,10 +400,11 @@ public final class LSMEngine implements KVStore {
                 awaitChange();
                 checkBackgroundFailure();
             }
+            failure = automaticCompactionFailure;
         } catch (Throwable e) {
             failure = e;
         } finally {
-            finishClose(failure);
+            finishClose(failure, true);
         }
     }
 
@@ -383,8 +420,12 @@ public final class LSMEngine implements KVStore {
         return true;
     }
 
-    private void finishClose(Throwable failure) throws IOException {
+    private void finishClose(Throwable failure, boolean retryDeletes) throws IOException {
         stopWorkers();
+        if (retryDeletes) {
+            // An old file that remains in use does not make close fail.
+            deletePending(Integer.MAX_VALUE);
+        }
         failure = closeResources(failure);
         closed = true;
         notifyAll();
@@ -446,13 +487,17 @@ public final class LSMEngine implements KVStore {
             stopWorkers();
             checkBackgroundFailure();
             List<SSTableReader> inputs = List.copyOf(sstables);
-            if (needsCompaction(inputs)) {
-                compactAll(inputs, nextSequence++, deletesBeforeCrash);
+            if (deletePending(Integer.MAX_VALUE) == null && needsCompaction(inputs)) {
+                IOException mergeFailure = compactAll(inputs, nextSequence++);
+                if (mergeFailure != null) {
+                    throw mergeFailure;
+                }
+                deletePending(deletesBeforeCrash);
             }
         } catch (Throwable e) {
             failure = e;
         } finally {
-            finishClose(failure);
+            finishClose(failure, false);
         }
     }
 
@@ -462,7 +507,7 @@ public final class LSMEngine implements KVStore {
      */
     public synchronized void closeAbruptly() throws IOException {
         if (beginClose()) {
-            finishClose(null);
+            finishClose(null, false);
         }
     }
 
@@ -540,12 +585,15 @@ public final class LSMEngine implements KVStore {
         if (logs.size() == 2) {
             Path older = logs.get(0);
             SkipListMemtable recovered = new SkipListMemtable();
-            WriteAheadLog.recover(older, recovered::put);
+            damagedLog = WriteAheadLog.recoverWithBackup(older, recovered::put);
             pending = new Pending(recovered, older, null, Files.size(older));
         }
         walPath = logs.isEmpty() ? legacy : logs.getLast();
         walGeneration = walGeneration(walPath);
-        WriteAheadLog.recover(walPath, memtable::put);
+        Path activeBackup = WriteAheadLog.recoverWithBackup(walPath, memtable::put);
+        if (activeBackup != null) {
+            damagedLog = activeBackup;
+        }
         wal = new WriteAheadLog(walPath, config.syncOnWrite);
     }
 
@@ -747,7 +795,8 @@ public final class LSMEngine implements KVStore {
 
     private void maybeStartCompaction() {
         if (autoCompact && compactionDue && compaction == null && !flushing
-                && !workersStopping() && sstables.size() >= config.compactionThreshold) {
+                && !workersStopping() && automaticCompactionFailure == null
+                && sstables.size() >= config.compactionThreshold) {
             startCompaction(false);
         }
     }
@@ -771,10 +820,29 @@ public final class LSMEngine implements KVStore {
                 }
                 work = compaction;
             }
-            if (!work.forced() || needsCompaction(work.inputs())) {
-                compactAll(work.inputs(), work.sequence(), Integer.MAX_VALUE);
+            IOException cleanupFailure = deletePending(Integer.MAX_VALUE);
+            IOException mergeFailure = null;
+            if (cleanupFailure == null) {
+                boolean merge = !work.forced;
+                if (work.forced) {
+                    try {
+                        merge = needsCompaction(work.inputs);
+                    } catch (IOException e) {
+                        mergeFailure = e;
+                    }
+                }
+                if (merge) {
+                    mergeFailure = compactAll(work.inputs, work.sequence);
+                    // A successful merge can leave old files queued if the OS holds them open.
+                    cleanupFailure = deletePending(Integer.MAX_VALUE);
+                }
             }
             synchronized (this) {
+                if (work.forced) {
+                    work.failure = mergeFailure != null ? mergeFailure : cleanupFailure;
+                } else if (mergeFailure != null) {
+                    automaticCompactionFailure = mergeFailure;
+                }
                 compaction = null;
                 maybeStartCompaction();
                 notifyAll();
@@ -786,47 +854,64 @@ public final class LSMEngine implements KVStore {
         return inputs.size() > 1 || (inputs.size() == 1 && hasTombstone(inputs.getFirst()));
     }
 
-    /** Merges a snapshot of all published tables, then deletes its inputs oldest first. */
-    private void compactAll(List<SSTableReader> inputs, long sequence, int maxDeletes) throws IOException {
+    /** Merges a snapshot of published tables and queues its inputs for oldest-first deletion. */
+    private IOException compactAll(List<SSTableReader> inputs, long sequence) throws IOException {
         Path outputFile = sstablePath(sequence);
-        Compactor.compact(inputs, outputFile);
+        try {
+            Compactor.compact(inputs, outputFile);
+        } catch (IOException e) {
+            // The inputs are still live. A failed output cleanup makes further writes unsafe.
+            if (e.getSuppressed().length != 0) {
+                throw e;
+            }
+            return e;
+        }
         SSTableReader compacted = openOutputTable(outputFile, sequence);
+        boolean empty = compacted.entryCount() == 0;
         synchronized (this) {
             sstables.removeAll(inputs);
-            if (compacted.entryCount() > 0) {
+            if (!empty) {
                 sstables.add(compacted);
                 sstables.sort(Comparator.comparingLong(SSTableReader::sequence).reversed());
             }
         }
-        // Keep any tombstone on disk until every older version is durably gone.
+        for (SSTableReader input : inputs.reversed()) {
+            pendingDeletes.addLast(input.path());
+        }
+        if (empty) {
+            pendingDeletes.addLast(compacted.path());
+        }
+        // Close readers before deleting their files, especially on Windows.
         Throwable failure = null;
         for (SSTableReader input : inputs) {
             failure = closeResource(input, failure);
         }
-        boolean empty = compacted.entryCount() == 0;
         if (empty) {
             failure = closeResource(compacted, failure);
         }
         if (failure != null) {
             throw new IOException("Could not close compaction inputs", failure);
         }
-        int deleted = 0;
-        for (SSTableReader input : inputs.reversed()) {
-            if (deleted == maxDeletes) {
-                return;
+        return null;
+    }
+
+    /** Stops at the first deletion failure so newer tombstones remain on disk. */
+    private IOException deletePending(int maxDeletes) {
+        for (int i = 0; i != maxDeletes && !pendingDeletes.isEmpty(); i++) {
+            try {
+                deleteDurably(pendingDeletes.getFirst());
+            } catch (IOException failure) {
+                return failure;
             }
-            deleteDurably(input.path());
-            deleted++;
+            pendingDeletes.removeFirst();
         }
-        if (empty && deleted != maxDeletes) {
-            deleteDurably(compacted.path());
-        }
+        return null;
     }
 
     private void deleteDurably(Path path) throws IOException {
-        if (Files.deleteIfExists(path)) {
-            FileSync.syncDirectory(dir.toAbsolutePath());
-        }
+        Files.deleteIfExists(path);
+        // Retry the sync even if an earlier attempt unlinked the file before failing.
+        FileSync.syncDirectory(dir.toAbsolutePath());
     }
 
     /**
@@ -840,6 +925,8 @@ public final class LSMEngine implements KVStore {
                     return true;
                 }
             }
+        } catch (UncheckedIOException e) {
+            throw e.getCause();
         }
         return false;
     }

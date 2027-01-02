@@ -181,9 +181,17 @@ public final class BackgroundMaintenanceTest {
             assertEquals(List.of(dir.resolve("wal-0000000000000001.log"),
                             dir.resolve("wal-0000000000000002.log")), logs(dir),
                     "failed flush retains both numbered WALs");
-            Files.write(logs(dir).getLast(), new byte[]{0, 0, 0}, StandardOpenOption.APPEND);
-
+            List<Path> walFiles = logs(dir);
+            for (Path log : walFiles) {
+                Files.write(log, new byte[]{0, 0, 0}, StandardOpenOption.APPEND);
+            }
+            byte[] olderWal = Files.readAllBytes(walFiles.getFirst());
+            byte[] newerWal = Files.readAllBytes(walFiles.getLast());
             try (LSMEngine reopened = LSMEngine.open(dir, config)) {
+                assertArrayEquals(olderWal, Files.readAllBytes(dir.resolve("wal-0000000000000001.log.damaged-1")),
+                        "older WAL is backed up before repair");
+                assertArrayEquals(newerWal, Files.readAllBytes(reopened.damagedLog()),
+                        "recovery reports the newest damaged WAL backup");
                 assertNull(reopened.get("gone"), "newer WAL tombstone shadows both older WAL and SSTable");
                 assertArrayEquals(value(4), reopened.get("shared"), "newer WAL overwrite wins");
                 assertArrayEquals(new byte[512], reopened.get("older-only"), "older WAL is replayed");

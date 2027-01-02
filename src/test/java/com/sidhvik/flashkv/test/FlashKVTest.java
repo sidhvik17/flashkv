@@ -24,6 +24,7 @@ public final class FlashKVTest {
         testHelpOptions();
         testHelpDoesNotCreateDirectory();
         testInvalidArgumentsPrintUsageAndFail();
+        testFailedCommandsSetExitCode();
         testOpenFailureForFilePath();
         testOpenFailureForLockedStore();
         testDamagedTableIsReportedAndSessionContinues();
@@ -36,6 +37,7 @@ public final class FlashKVTest {
         testInvalidDelDoesNotDeleteExisting();
         testHelpListsCommands();
         testUnknownCommandSuggestsHelp();
+        testDamagedLogWarning();
         testExitAndQuit();
         testDeleteMissingKeyDoesNotMutateDb();
         testDeleteExistingKey();
@@ -176,6 +178,48 @@ public final class FlashKVTest {
                 "invalid arguments should print the same usage text");
         Asserts.assertTrue(invalidOption.stderr().contains("Usage:"), "invalid option should show usage");
         Asserts.assertEquals("", invalidOption.stdout(), "invalid arguments should not print to stdout");
+    }
+
+    private static void testFailedCommandsSetExitCode() throws Exception {
+        Path tempDir = Files.createTempDirectory("flashkv-failed-commands-test-");
+        try {
+            try (LSMEngine engine = LSMEngine.open(tempDir)) {
+                engine.put("a", "1".getBytes(StandardCharsets.UTF_8));
+            }
+            Path table = tempDir.resolve("sstable-0000000000000001.db");
+            try (java.io.RandomAccessFile file = new java.io.RandomAccessFile(table.toFile(), "rw")) {
+                file.seek(5); // Value length after the key length and the one-byte key.
+                file.writeInt(10_000);
+            }
+
+            String input = "\nput\nget\ndel\nscan\npt\nget a\nget missing\ndel missing\n"
+                    + "put b error: x\nget b\nput c done\nexit\n";
+            CliResult result = runCliWithInput(input, tempDir.toString());
+            String nl = System.lineSeparator();
+            String greeting = "FlashKV ready at " + tempDir.toAbsolutePath() + nl
+                    + "Type 'help' to see available commands." + nl;
+            String unknown = "Unknown command: pt. Type 'help' to see available commands.";
+            Asserts.assertEquals(1, result.exitCode(), "exit should preserve earlier failures");
+            Asserts.assertEquals(greeting + String.join(nl,
+                    "Usage: put <key> <value>",
+                    "Usage: get <key>",
+                    "Usage: del <key>",
+                    "Usage: scan <from> <to>",
+                    unknown,
+                    "error: java.io.EOFException",
+                    "(nil)", "(not found)", "ok", "error: x", "ok", "bye") + nl,
+                    result.stdout(), "commands should keep running and print their usual output");
+            Asserts.assertEquals("Failed commands: 6, the first one in line 2" + nl,
+                    result.stderr(), "blank lines count and missing keys are valid");
+
+            CliResult eof = runCliWithInput("pt", tempDir.toString());
+            Asserts.assertEquals(1, eof.exitCode(), "EOF should preserve a failed command");
+            Asserts.assertEquals(greeting + unknown + nl, eof.stdout(), "unknown command at EOF");
+            Asserts.assertEquals("Failed commands: 1, the first one in line 1" + nl,
+                    eof.stderr(), "failure summary at EOF");
+        } finally {
+            deleteRecursively(tempDir);
+        }
     }
 
     private static void testOpenFailureForFilePath() throws Exception {
@@ -522,6 +566,23 @@ public final class FlashKVTest {
             Asserts.assertTrue(output.contains("Unknown command: foobar"), "missing unknown cmd msg");
             Asserts.assertTrue(output.toLowerCase().contains("help"), "missing help suggestion");
         });
+    }
+
+    private static void testDamagedLogWarning() throws Exception {
+        Path dir = Files.createTempDirectory("flashkv-damaged-log-");
+        try {
+            Files.write(dir.resolve("wal.log"), new byte[]{1, 2});
+            CliResult result = runCli(dir.toString());
+            List<String> lines = result.stdout().lines().toList();
+            int help = lines.indexOf("Type 'help' to see available commands.");
+            Asserts.assertTrue(help > 0, "expected help after warning");
+            Asserts.assertEquals("Warning: a part of wal.log could not be read. "
+                    + "The last changes can be missing. The old file is " + dir.resolve("wal.log.damaged-1"),
+                    lines.get(help - 1), "warning directly above help");
+            Asserts.assertTrue(!runCli(dir.toString()).stdout().contains("Warning:"), "clean reopen");
+        } finally {
+            deleteRecursively(dir);
+        }
     }
 
     private static void testExitAndQuit() throws Exception {

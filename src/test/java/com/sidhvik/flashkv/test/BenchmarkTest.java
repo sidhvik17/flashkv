@@ -1,7 +1,5 @@
 package com.sidhvik.flashkv.test;
 
-import com.sidhvik.flashkv.bench.Benchmark;
-
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -9,18 +7,46 @@ import java.nio.file.Path;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-import static com.sidhvik.flashkv.test.Asserts.*;
+import com.sidhvik.flashkv.bench.Benchmark;
+import static com.sidhvik.flashkv.test.Asserts.assertEquals;
+import static com.sidhvik.flashkv.test.Asserts.assertTrue;
 
 public final class BenchmarkTest {
 
     private static final Pattern MISS_RATE =
             Pattern.compile("read misses\\s*:\\s*([\\d,]+) ops/s");
+    private static final Pattern SCAN_RATE =
+            Pattern.compile("range scans\\s*:\\s*([\\d,]+) ops/s");
 
     public static void run() throws Exception {
+        rangeScansWorkForDifferentOperationCounts();
         invalidArgumentsPrintUsageAndDoNotCreateTempDirectories();
         missingKeysLieBetweenStoredKeysAndReadsUseSSTables();
         oneOperationRunsMissPhaseAndCleansUp();
         syncFlagEnablesSyncedWrites();
+    }
+
+    private static void rangeScansWorkForDifferentOperationCounts()
+            throws IOException, InterruptedException {
+        assertRangeScansWork(1);
+        assertRangeScansWork(50);
+        assertRangeScansWork(2000);
+    }
+
+    private static void assertRangeScansWork(int numOps)
+            throws IOException, InterruptedException {
+        ProcessResult result = runBenchmark(String.valueOf(numOps));
+
+        assertEquals(0, result.exitCode(),
+                "range-scan benchmark succeeds with " + numOps
+                        + " operations: " + result.output());
+
+        Matcher scanRate = SCAN_RATE.matcher(result.output());
+        assertTrue(scanRate.find(),
+                "benchmark reports range scans: " + result.output());
+
+        assertTrue(Long.parseLong(scanRate.group(1).replace(",", "")) > 0,
+                "range scans perform operations: " + result.output());
     }
 
     private static void invalidArgumentsPrintUsageAndDoNotCreateTempDirectories()

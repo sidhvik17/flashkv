@@ -4,6 +4,7 @@ import com.sidhvik.flashkv.sstable.SSTableReader;
 import com.sidhvik.flashkv.sstable.SSTableWriter;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
@@ -35,6 +36,8 @@ public final class Compactor {
                 estimatedCount += table.entryCount();
             }
             SSTableWriter.write(outputFile, new MergedIterator(sources, true), estimatedCount);
+        } catch (UncheckedIOException e) {
+            throw e.getCause();
         } finally {
             MergedIterator.closeSources(sources);
         }

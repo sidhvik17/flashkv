@@ -14,6 +14,7 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
@@ -99,17 +100,24 @@ public final class WriteAheadLog implements Closeable {
      * torn or corrupt record. Returns the number of records replayed.
      */
     public static int replay(Path path, BiConsumer<String, byte[]> consumer) throws IOException {
-        return replay(path, consumer, false);
+        return replay(path, consumer, false).count();
     }
 
     /** Replay and remove any torn or corrupt tail before the engine opens the log for append. */
     public static void recover(Path path, BiConsumer<String, byte[]> consumer) throws IOException {
-        replay(path, consumer, true);
+        recoverWithBackup(path, consumer);
     }
 
-    private static int replay(Path path, BiConsumer<String, byte[]> consumer, boolean repair) throws IOException {
+    /** Recover the log and return the copy made before truncation, or null for an intact log. */
+    public static Path recoverWithBackup(Path path, BiConsumer<String, byte[]> consumer) throws IOException {
+        return replay(path, consumer, true).backup();
+    }
+
+    private record ReplayResult(int count, Path backup) {}
+
+    private static ReplayResult replay(Path path, BiConsumer<String, byte[]> consumer, boolean repair) throws IOException {
         if (Files.notExists(path)) {
-            return 0;
+            return new ReplayResult(0, null);
         }
         int replayed = 0;
         long fileSize = Files.size(path);
@@ -156,12 +164,31 @@ public final class WriteAheadLog implements Closeable {
                 validBytes += 2L * Integer.BYTES + length;
             }
         }
+        Path backup = null;
         if (repair && validBytes < Files.size(path)) {
+            backup = copyDamagedLog(path);
             try (FileChannel channel = FileChannel.open(path, StandardOpenOption.WRITE)) {
                 channel.truncate(validBytes);
             }
         }
-        return replayed;
+        return new ReplayResult(replayed, backup);
+    }
+
+    private static Path copyDamagedLog(Path path) throws IOException {
+        for (int number = 1; ; number++) {
+            Path copy = path.resolveSibling(path.getFileName() + ".damaged-" + number);
+            try {
+                Files.copy(path, copy);
+            } catch (FileAlreadyExistsException taken) {
+                continue;
+            }
+            // Make the original bytes and the new directory entry durable before truncating.
+            try (FileChannel channel = FileChannel.open(copy, StandardOpenOption.WRITE)) {
+                channel.force(true);
+            }
+            FileSync.syncDirectory(copy.toAbsolutePath().getParent());
+            return copy;
+        }
     }
 
     /**

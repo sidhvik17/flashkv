@@ -4,7 +4,9 @@ import com.sidhvik.flashkv.core.Entry;
 import com.sidhvik.flashkv.engine.LSMEngine;
 import com.sidhvik.flashkv.sstable.SSTableWriter;
 
+import java.io.FileInputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.SyncFailedException;
 import java.io.UncheckedIOException;
 import java.nio.channels.FileChannel;
@@ -48,6 +50,7 @@ public final class EngineTest {
         writesSurviveTornWalRecovery();
         deletedKeyStaysDeletedAfterCrash();
         recoveryKeepsOnlyCompleteWalRecords();
+        recoveryKeepsEarlierDamagedLogs();
         flushedDataSurvivesReopen();
         walRecoveryKeepsNewestWriteAfterCrash();
         overwriteAfterCompactionAndReopenWins();
@@ -72,6 +75,8 @@ public final class EngineTest {
         scanRejectsNullBounds();
         crashDuringCompactionCleanupKeepsDeletedKeysDeleted();
         crashWhileRemovingAnEmptyCompactionKeepsEverythingDeleted();
+        tableInUseDoesNotBringDeletedKeysBack();
+        failedMergeKeepsTheOldTables();
         strayFileWithATableLikeNameIsIgnored();
         failedOpenReleasesTheLockAndEveryTable();
         failedOpenAfterTheTablesLoadReleasesEverything();
@@ -632,11 +637,57 @@ public final class EngineTest {
         }
     }
 
+    private static void recoveryKeepsEarlierDamagedLogs() throws IOException {
+        Path dir = tempDir();
+        try {
+            Path log = dir.resolve("wal.log");
+            Path first = dir.resolve("wal.log.damaged-1");
+            Path second = dir.resolve("wal.log.damaged-2");
+            byte[] one = {1};
+            byte[] two = {2, 3};
+            byte[] three = {4, 5, 6};
+
+            try (LSMEngine engine = LSMEngine.open(dir)) {
+                assertNull(engine.damagedLog(), "missing log");
+            }
+            Files.write(log, one);
+            try (LSMEngine engine = LSMEngine.open(dir)) {
+                assertEquals(first, engine.damagedLog(), "first copy");
+            }
+            Files.write(log, two);
+            try (LSMEngine engine = LSMEngine.open(dir)) {
+                assertEquals(second, engine.damagedLog(), "second copy");
+            }
+            assertArrayEquals(one, Files.readAllBytes(first), "preserve first copy");
+            assertArrayEquals(two, Files.readAllBytes(second), "second copy");
+
+            try (LSMEngine engine = LSMEngine.open(dir)) {
+                assertNull(engine.damagedLog(), "clean reopen after damage");
+            }
+            Files.delete(first);
+            Files.write(log, three);
+            try (LSMEngine engine = LSMEngine.open(dir)) {
+                assertEquals(first, engine.damagedLog(), "reuse first free number");
+            }
+            assertArrayEquals(three, Files.readAllBytes(first), "replacement copy");
+            assertArrayEquals(two, Files.readAllBytes(second), "preserve second copy");
+        } finally {
+            deleteRecursively(dir);
+        }
+    }
+
     private static void checkWalRecovery(Path dir, byte[] input, byte[] expected, String message) throws IOException {
         Path path = dir.resolve("wal.log");
         Files.write(path, input);
-        LSMEngine.open(dir).closeAbruptly();
+        LSMEngine engine = LSMEngine.open(dir);
+        engine.closeAbruptly();
         assertArrayEquals(expected, Files.readAllBytes(path), message);
+        if (input.length == expected.length) {
+            assertNull(engine.damagedLog(), message);
+        } else {
+            assertNotNull(engine.damagedLog(), message);
+            assertArrayEquals(input, Files.readAllBytes(engine.damagedLog()), message);
+        }
     }
 
     private static void flushedDataSurvivesReopen() throws IOException {
@@ -1069,6 +1120,118 @@ public final class EngineTest {
                 deleteRecursively(dir);
             }
         }
+    }
+
+    /** Windows cannot delete a file while it is being read (#123). */
+    private static void tableInUseDoesNotBringDeletedKeysBack() throws IOException {
+        if (!System.getProperty("os.name", "").startsWith("Windows")) {
+            return;
+        }
+        for (boolean abrupt : new boolean[] {false, true}) {
+            Path dir = tempDir();
+            try {
+                LSMEngine engine = openWithTwoTables(dir);
+                try (InputStream other = new FileInputStream(table(dir, 1).toFile())) {
+                    deleteAAndBWhileTableIsInUse(engine);
+                    if (abrupt) {
+                        engine.closeAbruptly();
+                    } else {
+                        engine.close();
+                    }
+                    try (LSMEngine reopened = LSMEngine.open(dir)) {
+                        assertNull(reopened.get("a"), "a stays deleted, abrupt=" + abrupt);
+                        assertNull(reopened.get("b"), "b stays deleted, abrupt=" + abrupt);
+                    }
+                }
+            } finally {
+                deleteRecursively(dir);
+            }
+        }
+        for (String retry : new String[] {"flush", "compact", "close"}) {
+            Path dir = tempDir();
+            try (LSMEngine engine = openWithTwoTables(dir)) {
+                try (InputStream other = new FileInputStream(table(dir, 1).toFile())) {
+                    deleteAAndBWhileTableIsInUse(engine);
+                }
+                switch (retry) {
+                    case "flush" -> {
+                        engine.put("d", "4".getBytes(StandardCharsets.UTF_8));
+                        engine.flush();
+                        // The flush can return before the compaction worker retries deletion.
+                        long deadline = System.nanoTime() + 10_000_000_000L;
+                        while (Files.exists(table(dir, 2)) && System.nanoTime() < deadline) {
+                            java.util.concurrent.locks.LockSupport.parkNanos(1_000_000L);
+                        }
+                    }
+                    case "compact" -> engine.compact();
+                    default -> engine.close();
+                }
+                assertTrue(!Files.exists(table(dir, 1)), "table 1 is gone after " + retry);
+                assertTrue(!Files.exists(table(dir, 2)), "table 2 is gone after " + retry);
+            } finally {
+                deleteRecursively(dir);
+            }
+        }
+    }
+
+    /** A store holding one table with a, b and c, which merges as soon as there are two. */
+    private static LSMEngine openWithTwoTables(Path dir) throws IOException {
+        LSMEngine.Config config = new LSMEngine.Config();
+        config.compactionThreshold = 2;
+        LSMEngine engine = LSMEngine.open(dir, config);
+        engine.put("a", "1".getBytes(StandardCharsets.UTF_8));
+        engine.put("b", "2".getBytes(StandardCharsets.UTF_8));
+        engine.put("c", "3".getBytes(StandardCharsets.UTF_8));
+        engine.flush();
+        return engine;
+    }
+
+    private static void deleteAAndBWhileTableIsInUse(LSMEngine engine) throws IOException {
+        for (String key : new String[] {"a", "b"}) {
+            engine.delete(key);
+            engine.flush();
+            try {
+                engine.compact();
+                throw new AssertionError("compact must report the file it cannot delete");
+            } catch (IOException expected) {
+                // Table 1 is still in use.
+            }
+            assertNull(engine.get(key), key + " stays deleted");
+        }
+    }
+
+    private static void failedMergeKeepsTheOldTables() throws IOException {
+        Path dir = tempDir();
+        try {
+            LSMEngine.Config config = new LSMEngine.Config();
+            config.compactionThreshold = 2;
+            try (LSMEngine engine = LSMEngine.open(dir, config)) {
+                engine.put("a", "1".getBytes(StandardCharsets.UTF_8));
+                engine.flush();
+                // Table 2 is the next flush, table 3 the merge of both.
+                Files.createDirectory(table(dir, 3));
+                engine.put("b", "2".getBytes(StandardCharsets.UTF_8));
+                engine.flush();
+                try {
+                    engine.compact();
+                    throw new AssertionError("compact must report the failed automatic merge");
+                } catch (IOException expected) {
+                    // The merged table cannot be written.
+                }
+                Files.delete(table(dir, 3));
+                engine.compact();
+            }
+            try (LSMEngine reopened = LSMEngine.open(dir, config)) {
+                assertArrayEquals("1".getBytes(StandardCharsets.UTF_8), reopened.get("a"), "a is kept");
+                assertArrayEquals("2".getBytes(StandardCharsets.UTF_8), reopened.get("b"), "b is kept");
+            }
+        } finally {
+            deleteRecursively(dir);
+        }
+    }
+
+    private static Path table(Path dir, long sequence) {
+        return dir.resolve(String.format(Locale.ROOT, "sstable-%016d.db", sequence));
     }
 
     private static void strayFileWithATableLikeNameIsIgnored() throws IOException {
