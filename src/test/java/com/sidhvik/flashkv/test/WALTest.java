@@ -22,6 +22,8 @@ public final class WALTest {
         appendAndReplay();
         tornTailDoesNotAllocatePayload();
         payloadSizeLimit();
+        appendWritesExactBytes();
+        appendDoesNotCopyValue();
         tornTailIsIgnored();
         damagedMiddleRecordStopsReplay();
         failedRecoveryLeavesLogAlone();
@@ -109,6 +111,40 @@ public final class WALTest {
             List<String> keys = new ArrayList<>();
             WriteAheadLog.replay(path, (key, bytes) -> keys.add(key));
             assertEquals(List.of("é", "later"), keys, "replay at the limit and after rejection");
+        } finally {
+            Files.deleteIfExists(path);
+        }
+    }
+
+    private static void appendWritesExactBytes() throws IOException {
+        Path path = Files.createTempFile("flashkv-wal", ".log");
+        try {
+            try (WriteAheadLog wal = new WriteAheadLog(path)) {
+                wal.append("k", new byte[]{1, 2, 3});
+                wal.append("empty", new byte[0]);
+                wal.append("k", null);
+            }
+            byte[] expected = {
+                0, 0, 0, 12, 89, 103, (byte) -104, 32, 0, 0, 0, 1, 107, 0, 0, 0, 3, 1, 2, 3,
+                0, 0, 0, 13, 60, 94, (byte) -31, 5, 0, 0, 0, 5, 101, 109, 112, 116, 121, 0, 0, 0, 0,
+                0, 0, 0, 9, 29, 12, (byte) -95, (byte) -76, 0, 0, 0, 1, 107, (byte) -1, (byte) -1, (byte) -1, (byte) -1
+            };
+            assertArrayEquals(expected, Files.readAllBytes(path), "WAL record bytes match format");
+        } finally {
+            Files.deleteIfExists(path);
+        }
+    }
+
+    private static void appendDoesNotCopyValue() throws IOException {
+        Path path = Files.createTempFile("flashkv-wal", ".log");
+        int valueSize = 8 * 1024 * 1024;
+        byte[] value = new byte[valueSize];
+        try (WriteAheadLog wal = new WriteAheadLog(path)) {
+            var bean = (com.sun.management.ThreadMXBean) java.lang.management.ManagementFactory.getThreadMXBean();
+            long before = bean.getCurrentThreadAllocatedBytes();
+            wal.append("large", value);
+            long allocated = bean.getCurrentThreadAllocatedBytes() - before;
+            assertTrue(allocated < valueSize / 2, "append allocated " + allocated + " bytes");
         } finally {
             Files.deleteIfExists(path);
         }
