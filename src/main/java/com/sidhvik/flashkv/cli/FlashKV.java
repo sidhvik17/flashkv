@@ -88,18 +88,35 @@ public final class FlashKV {
             out.println("Type 'help' to see available commands.");
 
             Scanner scanner = new Scanner(in);
+            long lineNumber = 0;
+            long failures = 0;
+            long firstFailureLine = 0;
             while (scanner.hasNextLine()) {
                 String line = scanner.nextLine().trim();
+                lineNumber++;
                 if (line.isEmpty()) {
                     continue;
                 }
+                CommandResult result;
                 try {
-                    if (!execute(engine, line, out)) {
-                        break;
-                    }
+                    result = executeCommand(engine, line, out);
                 } catch (Throwable t) {
                     out.println("error: " + String.valueOf(t).replaceAll("\\R", " "));
+                    result = CommandResult.FAILED;
                 }
+                if (result == CommandResult.EXIT) {
+                    break;
+                }
+                if (result == CommandResult.FAILED) {
+                    if (failures == 0) {
+                        firstFailureLine = lineNumber;
+                    }
+                    failures++;
+                }
+            }
+            if (failures > 0) {
+                err.println("Failed commands: " + failures + ", the first one in line " + firstFailureLine);
+                return 1;
             }
         }
         return 0;
@@ -169,7 +186,13 @@ public final class FlashKV {
         return "(" + value.length + " bytes) 0x" + hex + (shown < value.length ? "..." : "");
     }
 
+    private enum CommandResult { OK, FAILED, EXIT }
+
     public static boolean execute(LSMEngine engine, String line, PrintStream out) throws Exception {
+        return executeCommand(engine, line, out) != CommandResult.EXIT;
+    }
+
+    private static CommandResult executeCommand(LSMEngine engine, String line, PrintStream out) throws Exception {
         String[] parts = line.trim().split("\\s+", 2);
         String command = parts[0].toLowerCase(Locale.ROOT);
         switch (command) {
@@ -177,7 +200,7 @@ public final class FlashKV {
                 ParsedKey parsed = parseKey(parts.length < 2 ? "" : parts[1]);
                 if (parsed == null || parsed.rest().isBlank()) {
                     out.println("Usage: put <key> <value>");
-                    break;
+                    return CommandResult.FAILED;
                 }
                 engine.put(parsed.key(), parsed.rest().getBytes(StandardCharsets.UTF_8));
                 out.println("ok");
@@ -186,7 +209,7 @@ public final class FlashKV {
                 ParsedKey parsed = parseKey(parts.length < 2 ? "" : parts[1]);
                 if (parsed == null || !parsed.rest().isEmpty()) {
                     out.println("Usage: get <key>");
-                    break;
+                    return CommandResult.FAILED;
                 }
                 byte[] value = engine.get(parsed.key());
                 out.println(value == null ? "(nil)" : formatValue(value));
@@ -195,7 +218,7 @@ public final class FlashKV {
                 ParsedKey parsed = parseKey(parts.length < 2 ? "" : parts[1]);
                 if (parsed == null || !parsed.rest().isEmpty()) {
                     out.println("Usage: del <key>");
-                    break;
+                    return CommandResult.FAILED;
                 }
 
                 if (engine.get(parsed.key()) == null) {
@@ -210,7 +233,7 @@ public final class FlashKV {
                 ParsedKey to = from == null ? null : parseKey(from.rest());
                 if (to == null || !to.rest().isEmpty()) {
                     out.println("Usage: scan <from> <to>");
-                    break;
+                    return CommandResult.FAILED;
                 }
                 List<Entry> entries = engine.scan(from.key(), to.key());
                 for (Entry entry : entries) {
@@ -230,11 +253,14 @@ public final class FlashKV {
             case "help" -> out.println(HELP_MESSAGE);
             case "exit", "quit" -> {
                 out.println("bye");
-                return false;
+                return CommandResult.EXIT;
             }
-            default -> out.println("Unknown command: " + command + ". Type 'help' to see available commands.");
+            default -> {
+                out.println("Unknown command: " + command + ". Type 'help' to see available commands.");
+                return CommandResult.FAILED;
+            }
         }
-        return true;
+        return CommandResult.OK;
     }
 
 }

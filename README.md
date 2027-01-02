@@ -134,6 +134,8 @@ exit
 bye
 ```
 
+The CLI exits with code 0 if all commands succeed or 1 if any command fails, even when later commands succeed.
+
 Maven users: `mvn package` runs the same `TestRunner` in its own JVM during the `test` phase (via `exec-maven-plugin`). If a test fails, the build fails and no jar is produced. When the tests pass, it produces a runnable jar. The plugin is a build-time dependency only; FlashKV has no runtime dependency.
 
 ## WAL sync benchmark
