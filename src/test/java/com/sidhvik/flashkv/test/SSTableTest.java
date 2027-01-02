@@ -6,6 +6,7 @@ import com.sidhvik.flashkv.engine.LSMEngine;
 import com.sidhvik.flashkv.sstable.SSTableReader;
 import com.sidhvik.flashkv.sstable.SSTableWriter;
 
+import java.io.EOFException;
 import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.nio.charset.StandardCharsets;
@@ -80,6 +81,7 @@ public final class SSTableTest {
 
         damagedTableIsClosedByIterators();
         damagedTableIsClosedByScanAndCompact();
+        damagedTableThrowsEOFExceptionDuringAutomaticCompaction();
     }
 
     /** An EOFException, a RuntimeException and an OutOfMemoryError. */
@@ -122,6 +124,51 @@ public final class SSTableTest {
         }
     }
 
+    private static void damagedTableThrowsEOFExceptionDuringAutomaticCompaction() throws IOException {
+        for (boolean close : new boolean[] {false, true}) {
+            Path dir = Files.createTempDirectory("flashkv-damaged");
+            try {
+                try (LSMEngine engine = LSMEngine.open(dir)) {
+                    engine.put("a", new byte[1]);
+                    engine.put("b", new byte[1]);
+                    engine.flush();
+                }
+
+                damage(dir.resolve("sstable-0000000000000001.db"), 10, 1_000_000);
+
+                LSMEngine.Config config = new LSMEngine.Config();
+                config.compactionThreshold = 2;
+
+                try (LSMEngine engine = LSMEngine.open(dir, config)) {
+                    engine.put("c", new byte[1]);
+                    if (close) {
+                        assertEOFException(engine::close, "close");
+                    } else {
+                        assertEOFException(engine::flush, "flush");
+                    }
+                }
+            } finally {
+                try (Stream<Path> stream = Files.list(dir)) {
+                    for (Path file : stream.toList()) {
+                        Files.delete(file);
+                    }
+                }
+                Files.delete(dir);
+            }
+        }
+    }
+
+    private static void assertEOFException(Action action, String what) {
+        try {
+            action.run();
+        } catch (EOFException expected) {
+            return;
+        } catch (IOException | RuntimeException unexpected) {
+            throw new AssertionError(what + " should throw EOFException", unexpected);
+        }
+        throw new AssertionError(what + " should throw EOFException");
+    }
+
     private static void checkEngine(int tables, int damaged, long offset, int badLength,
                                     boolean compact) throws IOException {
         Path dir = Files.createTempDirectory("flashkv-damaged");
@@ -141,10 +188,12 @@ public final class SSTableTest {
         damage(files.get(damaged), offset, badLength);
 
         try (LSMEngine engine = LSMEngine.open(dir)) {
-            if (compact) {
-                assertFails(engine::compact, "compact");
+            Action action = compact ? engine::compact : () -> engine.scan("a", "c");
+            String what = compact ? "compact" : "scan";
+            if (badLength == 1_000_000) {
+                assertEOFException(action, what);
             } else {
-                assertFails(() -> engine.scan("a", "c"), "scan");
+                assertFails(action, what);
             }
         }
         try (Stream<Path> stream = Files.list(dir)) {

@@ -12,6 +12,7 @@ import com.sidhvik.flashkv.sstable.SSTableWriter;
 import com.sidhvik.flashkv.wal.WriteAheadLog;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
 import java.nio.file.DirectoryStream;
@@ -242,6 +243,8 @@ public final class LSMEngine implements KVStore {
                 Entry entry = merged.next();
                 results.add(copyEntry(entry));
             }
+        } catch (UncheckedIOException e) {
+            throw e.getCause();
         } finally {
             MergedIterator.closeSources(sources);
         }
@@ -533,6 +536,8 @@ public final class LSMEngine implements KVStore {
                     return true;
                 }
             }
+        } catch (UncheckedIOException e) {
+            throw e.getCause();
         }
         return false;
     }
