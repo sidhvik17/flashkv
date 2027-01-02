@@ -97,6 +97,7 @@ public final class LSMEngine implements KVStore {
     private final List<SSTableReader> sstables = new ArrayList<>();
     private SkipListMemtable memtable = new SkipListMemtable();
     private WriteAheadLog wal;
+    private Path damagedLog;
     private FileChannel lockChannel;
     private FileLock dirLock;
     private long nextSequence = 1;
@@ -142,6 +143,11 @@ public final class LSMEngine implements KVStore {
             throw e;
         }
         return engine;
+    }
+
+    /** Returns the original log copied during this open, or null if no repair was needed. */
+    public Path damagedLog() {
+        return damagedLog;
     }
 
     private static void requirePositive(String setting, long value) {
@@ -446,7 +452,7 @@ public final class LSMEngine implements KVStore {
 
     private void recoverFromWal() throws IOException {
         Path walPath = dir.resolve(WAL_FILE);
-        WriteAheadLog.recover(walPath, (key, value) -> memtable.put(key, value));
+        damagedLog = WriteAheadLog.recoverWithBackup(walPath, (key, value) -> memtable.put(key, value));
         wal = new WriteAheadLog(walPath, config.syncOnWrite);
     }
 

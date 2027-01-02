@@ -36,6 +36,7 @@ public final class FlashKVTest {
         testInvalidDelDoesNotDeleteExisting();
         testHelpListsCommands();
         testUnknownCommandSuggestsHelp();
+        testDamagedLogWarning();
         testExitAndQuit();
         testDeleteMissingKeyDoesNotMutateDb();
         testDeleteExistingKey();
@@ -522,6 +523,23 @@ public final class FlashKVTest {
             Asserts.assertTrue(output.contains("Unknown command: foobar"), "missing unknown cmd msg");
             Asserts.assertTrue(output.toLowerCase().contains("help"), "missing help suggestion");
         });
+    }
+
+    private static void testDamagedLogWarning() throws Exception {
+        Path dir = Files.createTempDirectory("flashkv-damaged-log-");
+        try {
+            Files.write(dir.resolve("wal.log"), new byte[]{1, 2});
+            CliResult result = runCli(dir.toString());
+            List<String> lines = result.stdout().lines().toList();
+            int help = lines.indexOf("Type 'help' to see available commands.");
+            Asserts.assertTrue(help > 0, "expected help after warning");
+            Asserts.assertEquals("Warning: a part of wal.log could not be read. "
+                    + "The last changes can be missing. The old file is " + dir.resolve("wal.log.damaged-1"),
+                    lines.get(help - 1), "warning directly above help");
+            Asserts.assertTrue(!runCli(dir.toString()).stdout().contains("Warning:"), "clean reopen");
+        } finally {
+            deleteRecursively(dir);
+        }
     }
 
     private static void testExitAndQuit() throws Exception {

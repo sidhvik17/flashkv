@@ -48,6 +48,7 @@ public final class EngineTest {
         writesSurviveTornWalRecovery();
         deletedKeyStaysDeletedAfterCrash();
         recoveryKeepsOnlyCompleteWalRecords();
+        recoveryKeepsEarlierDamagedLogs();
         flushedDataSurvivesReopen();
         walRecoveryKeepsNewestWriteAfterCrash();
         overwriteAfterCompactionAndReopenWins();
@@ -633,11 +634,57 @@ public final class EngineTest {
         }
     }
 
+    private static void recoveryKeepsEarlierDamagedLogs() throws IOException {
+        Path dir = tempDir();
+        try {
+            Path log = dir.resolve("wal.log");
+            Path first = dir.resolve("wal.log.damaged-1");
+            Path second = dir.resolve("wal.log.damaged-2");
+            byte[] one = {1};
+            byte[] two = {2, 3};
+            byte[] three = {4, 5, 6};
+
+            try (LSMEngine engine = LSMEngine.open(dir)) {
+                assertNull(engine.damagedLog(), "missing log");
+            }
+            Files.write(log, one);
+            try (LSMEngine engine = LSMEngine.open(dir)) {
+                assertEquals(first, engine.damagedLog(), "first copy");
+            }
+            Files.write(log, two);
+            try (LSMEngine engine = LSMEngine.open(dir)) {
+                assertEquals(second, engine.damagedLog(), "second copy");
+            }
+            assertArrayEquals(one, Files.readAllBytes(first), "preserve first copy");
+            assertArrayEquals(two, Files.readAllBytes(second), "second copy");
+
+            try (LSMEngine engine = LSMEngine.open(dir)) {
+                assertNull(engine.damagedLog(), "clean reopen after damage");
+            }
+            Files.delete(first);
+            Files.write(log, three);
+            try (LSMEngine engine = LSMEngine.open(dir)) {
+                assertEquals(first, engine.damagedLog(), "reuse first free number");
+            }
+            assertArrayEquals(three, Files.readAllBytes(first), "replacement copy");
+            assertArrayEquals(two, Files.readAllBytes(second), "preserve second copy");
+        } finally {
+            deleteRecursively(dir);
+        }
+    }
+
     private static void checkWalRecovery(Path dir, byte[] input, byte[] expected, String message) throws IOException {
         Path path = dir.resolve("wal.log");
         Files.write(path, input);
-        LSMEngine.open(dir).closeAbruptly();
+        LSMEngine engine = LSMEngine.open(dir);
+        engine.closeAbruptly();
         assertArrayEquals(expected, Files.readAllBytes(path), message);
+        if (input.length == expected.length) {
+            assertNull(engine.damagedLog(), message);
+        } else {
+            assertNotNull(engine.damagedLog(), message);
+            assertArrayEquals(input, Files.readAllBytes(engine.damagedLog()), message);
+        }
     }
 
     private static void flushedDataSurvivesReopen() throws IOException {

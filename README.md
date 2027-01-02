@@ -65,7 +65,8 @@ Every write the engine ever performs is sequential. That is why Cassandra can in
 ## Crash safety
 
 - Every mutation hits the WAL **before** the memtable; the test suite simulates a crash (handles dropped, no flush) and verifies puts *and* deletes survive reopen via WAL replay.
-- WAL records are CRC32-framed; a torn write at the tail is detected and skipped — verified by a test that appends a garbage half-record.
+- WAL records are CRC32-framed. Recovery stops at the first damaged or incomplete record, which can happen after a power cut. Later changes can be missing.
+- Before trimming `wal.log`, FlashKV saves the entire original file as `wal.log.damaged-1` (or the first free number) for inspection. If the copy fails, the store does not open and the log stays intact. The store does not need these copies to run.
 - SSTables are fsync'd before the WAL covering them is discarded; the ordering is what makes the handoff safe.
 - A LevelDB-style `LOCK` file (OS-level exclusive lock) prevents two engine instances from corrupting one directory.
 

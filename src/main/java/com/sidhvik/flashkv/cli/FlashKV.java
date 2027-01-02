@@ -85,6 +85,10 @@ public final class FlashKV {
                 out.println("This is a new, empty store.");
             }
 
+            if (engine.damagedLog() != null) {
+                out.println("Warning: a part of wal.log could not be read. "
+                        + "The last changes can be missing. The old file is " + engine.damagedLog());
+            }
             out.println("Type 'help' to see available commands.");
 
             Scanner scanner = new Scanner(in);
