@@ -1,6 +1,7 @@
 package com.sidhvik.flashkv.test;
 
 import com.sidhvik.flashkv.cli.FlashKV;
+import com.sidhvik.flashkv.core.Entry;
 import com.sidhvik.flashkv.engine.LSMEngine;
 
 import java.io.ByteArrayInputStream;
@@ -8,6 +9,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.PrintStream;
 import java.nio.ByteBuffer;
+import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
@@ -30,6 +32,8 @@ public final class FlashKVTest {
         testInvalidPathIsReported();
         testNewStoreWarning();
         testRunExecutesRepl();
+        testPipedUtf8InputPersistsAccentedAndHindiText();
+        testAlternateCharsetInputPersistsUtf8();
         testReadmeSession();
         testInvalidArgsPrintUsage();
         testInvalidPutDoesNotMutateDb();
@@ -355,6 +359,119 @@ public final class FlashKVTest {
             Asserts.assertEquals("", result.stderr(), "valid REPL session should not print errors");
         } finally {
             deleteRecursively(tempDir);
+        }
+    }
+
+    private static void testPipedUtf8InputPersistsAccentedAndHindiText() throws Exception {
+        String keyAcute = "caf\u00e9";
+        String keyGrave = "caf\u00e8";
+        String keyHindi = "\u0928\u092e\u0938\u094d\u0924\u0947";
+        String valueHindi = "\u0926\u0941\u0928\u093f\u092f\u093e";
+        byte[] inputBytes = ("put " + keyAcute + " 1\n"
+                + "put " + keyGrave + " 2\n"
+                + "put " + keyHindi + " " + valueHindi + "\n"
+                + "exit\n").getBytes(StandardCharsets.UTF_8);
+
+        for (boolean fromFile : new boolean[] {false, true}) {
+            Path tempDir = Files.createTempDirectory("flashkv-utf8-cli-test-");
+            Path dbDir = tempDir.resolve("db");
+            try {
+                ProcessBuilder builder = new ProcessBuilder(
+                        javaExecutable(),
+                        "-cp",
+                        absoluteClassPath(),
+                        FlashKV.class.getName(),
+                        dbDir.toString())
+                        .redirectErrorStream(true);
+                if (fromFile) {
+                    Path inputFile = tempDir.resolve("commands.txt");
+                    Files.write(inputFile, inputBytes);
+                    builder.redirectInput(inputFile.toFile());
+                }
+
+                Process process = builder.start();
+                if (!fromFile) {
+                    try (var stdin = process.getOutputStream()) {
+                        stdin.write(inputBytes);
+                    }
+                }
+                String output = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+                int exitCode = process.waitFor();
+                String mode = fromFile ? "file" : "pipe";
+                Asserts.assertEquals(0, exitCode, "UTF-8 " + mode + " process should succeed: " + output);
+
+                try (LSMEngine engine = LSMEngine.open(dbDir)) {
+                    Asserts.assertArrayEquals("1".getBytes(StandardCharsets.UTF_8), engine.get(keyAcute),
+                            "UTF-8 " + mode + " should persist acute key");
+                    Asserts.assertArrayEquals("2".getBytes(StandardCharsets.UTF_8), engine.get(keyGrave),
+                            "UTF-8 " + mode + " should persist grave key");
+                    Asserts.assertArrayEquals(valueHindi.getBytes(StandardCharsets.UTF_8), engine.get(keyHindi),
+                            "UTF-8 " + mode + " should persist Hindi key and value");
+                    List<Entry> accented = engine.scan("a", "z");
+                    Asserts.assertEquals(2, accented.size(),
+                            "UTF-8 " + mode + " should keep accented keys distinct");
+                    Asserts.assertEquals(keyGrave, accented.get(0).key(),
+                            "UTF-8 " + mode + " scan should contain grave key");
+                    Asserts.assertEquals(keyAcute, accented.get(1).key(),
+                            "UTF-8 " + mode + " scan should contain acute key");
+                }
+            } finally {
+                deleteRecursively(tempDir);
+            }
+        }
+    }
+
+    private static void testAlternateCharsetInputPersistsUtf8() throws Exception {
+        Charset ibm437 = Charset.forName("IBM437");
+        String keyAcute = "caf\u00e9";
+        String keyGrave = "caf\u00e8";
+        String keyGerman = "gr\u00fc\u00dfe";
+        byte[] inputBytes = ("put " + keyAcute + " 1\n"
+                + "put " + keyGrave + " 2\n"
+                + "put " + keyGerman + " " + keyAcute + "\n"
+                + "get " + keyAcute + "\n"
+                + "get " + keyGrave + "\n"
+                + "exit\n").getBytes(ibm437);
+
+        Asserts.assertArrayEquals(new byte[] {'c', 'a', 'f', (byte) 0x82}, keyAcute.getBytes(ibm437),
+                "IBM437 encoding for acute key should match Windows code page 437");
+        Asserts.assertArrayEquals(new byte[] {'c', 'a', 'f', (byte) 0x8A}, keyGrave.getBytes(ibm437),
+                "IBM437 encoding for grave key should match Windows code page 437");
+
+        Path dbDir = Files.createTempDirectory("flashkv-ibm437-test-");
+        try {
+            ByteArrayOutputStream stdout = new ByteArrayOutputStream();
+            ByteArrayOutputStream stderr = new ByteArrayOutputStream();
+            int exitCode;
+            try (PrintStream out = new PrintStream(stdout, true, StandardCharsets.UTF_8);
+                 PrintStream err = new PrintStream(stderr, true, StandardCharsets.UTF_8)) {
+                exitCode = FlashKV.run(
+                        new String[] {dbDir.toString()},
+                        new ByteArrayInputStream(inputBytes),
+                        out,
+                        err,
+                        ibm437);
+            }
+            Asserts.assertEquals(0, exitCode, "IBM437 REPL session should succeed");
+            Asserts.assertEquals("", stderr.toString(StandardCharsets.UTF_8),
+                    "IBM437 REPL session should not print errors");
+
+            try (LSMEngine engine = LSMEngine.open(dbDir)) {
+                Asserts.assertArrayEquals("1".getBytes(StandardCharsets.UTF_8), engine.get(keyAcute),
+                        "IBM437 acute key should be stored as UTF-8");
+                Asserts.assertArrayEquals("2".getBytes(StandardCharsets.UTF_8), engine.get(keyGrave),
+                        "IBM437 grave key should be stored as UTF-8");
+                Asserts.assertArrayEquals(keyAcute.getBytes(StandardCharsets.UTF_8), engine.get(keyGerman),
+                        "IBM437 key and value should be stored as UTF-8 bytes");
+                List<Entry> entries = engine.scan("a", "z");
+                Asserts.assertEquals(3, entries.size(),
+                        "distinct IBM437 keys should not overwrite each other");
+                Asserts.assertEquals(keyGrave, entries.get(0).key(), "scan should include grave key");
+                Asserts.assertEquals(keyAcute, entries.get(1).key(), "scan should include acute key");
+                Asserts.assertEquals(keyGerman, entries.get(2).key(), "scan should include German key");
+            }
+        } finally {
+            deleteRecursively(dbDir);
         }
     }
 
