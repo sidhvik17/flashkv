@@ -446,6 +446,8 @@ public final class FlashKVTest {
                     {"get   ", "Usage: get <key>"},
                     {"del", "Usage: del <key>"},
                     {"del   ", "Usage: del <key>"},
+                    {"prefix", "Usage: prefix <p>"},
+                    {"prefix a b", "Usage: prefix <p>"},
                     {"scan", "Usage: scan <from> <to>"},
                     {"scan apple", "Usage: scan <from> <to>"},
                     {"scan   ", "Usage: scan <from> <to>"},
@@ -505,6 +507,7 @@ public final class FlashKVTest {
             Asserts.assertTrue(output.contains("put <key> <value>"), "missing put usage");
             Asserts.assertTrue(output.contains("get <key>"), "missing get usage");
             Asserts.assertTrue(output.contains("del <key>"), "missing del usage");
+            Asserts.assertTrue(output.contains("prefix <p>"), "missing prefix usage");
             Asserts.assertTrue(output.contains("scan <from> <to>"), "missing scan usage");
             Asserts.assertTrue(output.contains("help"), "missing help command");
             Asserts.assertTrue(output.contains("exit / quit"), "missing exit/quit command");
@@ -655,6 +658,10 @@ public final class FlashKVTest {
                     "k = " + expected + System.lineSeparator() + "(1 entries)" + System.lineSeparator(),
                     buffer.toString(StandardCharsets.UTF_8),
                     "scan should show the value correctly");
+            String scan = buffer.toString(StandardCharsets.UTF_8);
+            buffer.reset();
+            FlashKV.execute(engine, "prefix k", out);
+            Asserts.assertEquals(scan, buffer.toString(StandardCharsets.UTF_8), "prefix formatting");
         });
     }
 
